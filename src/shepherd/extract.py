@@ -13,11 +13,16 @@ from typing import Literal
 import numpy as np
 from rdkit import Chem, rdBase
 from tqdm import tqdm
-from rdkit.Chem import AllChem, rdDetermineBonds
+from rdkit.Chem import AllChem
 
 from shepherd.generated_sample import GeneratedSample
 from shepherd_score.evaluations.evaluate.evals import _clean_dummy_atom_arrays
-from shepherd_score.evaluations.utils.convert_data import extract_mol_from_xyz_block
+from shepherd_score.evaluations.utils.convert_data import (
+    ChargeSpec,
+    extract_mol_from_xyz_block,
+    get_mol_from_atom_pos,
+    write_xyz_file,
+)
 from shepherd_score.conformer_generation import optimize_conformer_with_xtb_from_xyz_block, single_point_xtb_from_xyz
 
 def get_xyz_content(sample):
@@ -69,6 +74,7 @@ def mol_charges_from_sample(
     charge: int | None = None,
     num_processes: int = 1,
     xtb_timeout: int = 60,
+    expected_charge: ChargeSpec = None,
 ) -> tuple[Chem.Mol | None, np.ndarray | None]:
     """
     Convert a generated sample to an RDKit molecule and calculate xTB charges.
@@ -96,13 +102,20 @@ def mol_charges_from_sample(
         Number of CPU cores for xtb (default: 1).
     xtb_timeout: int
         Timeout for xtb (default: 60 seconds).
+    expected_charge: int | Sequence[int] | None
+        Charges to try for bond inference.
+        If an int (for example the conditioning charge), it is tried first,
+        followed by the default order 0, +1, -1, +2, -2. If a sequence of ints
+        (e.g. ``[3, -3, 0]``), it replaces the default order and only those
+        charges are tried, in order. If None, the default order is used.
+        Ignored when ``charge`` is given.
 
     Returns
     -------
     tuple[Chem.Mol | None, np.ndarray | None]:
         (mol, xtb partial_charges) for the sample
     """
-    mol = create_rdkit_molecule(sample, charge=charge)
+    mol = create_rdkit_molecule(sample, charge=charge, expected_charge=expected_charge)
     if mol is None:
         return None, None
     if charge is None:
@@ -158,6 +171,7 @@ def mol_charges_from_samples(
     charge: int | None = None,
     xtb_timeout: int = 60,
     verbose: bool = False,
+    expected_charge: ChargeSpec = None,
 ) -> list[tuple[Chem.Mol | None, np.ndarray | None]]:
     """
     Convert ShEPhERD outputs to RDKit molecules via xtb (shepherd-score /
@@ -181,6 +195,13 @@ def mol_charges_from_samples(
         Per-molecule xtb timeout in seconds.
     verbose: bool (default: False)
         Show a progress bar with tqdm.
+    expected_charge: int | Sequence[int] | None
+        Charges to try for bond inference.
+        If an int (for example the conditioning charge), it is tried first,
+        followed by the default order 0, +1, -1, +2, -2. If a sequence of ints
+        (e.g. ``[3, -3, 0]``), it replaces the default order and only those
+        charges are tried, in order. If None, the default order is used.
+        Ignored when ``charge`` is given.
 
     Returns
     -------
@@ -193,6 +214,7 @@ def mol_charges_from_samples(
         xtb_optimize=xtb_optimize,
         charge=charge,
         xtb_timeout=xtb_timeout,
+        expected_charge=expected_charge,
         num_processes=1, # per worker should stay at 1
     )
     if num_workers <= 0 or num_workers > len(samples):
@@ -217,110 +239,60 @@ def mol_charges_from_samples(
     ]
 
 
-def create_rdkit_molecule(sample, charge: int | None = None):
+def create_rdkit_molecule(
+    sample,
+    charge: int | None = None,
+    expected_charge: ChargeSpec = None,
+):
     """
     Create an RDKit molecule from ShEPhERD output using its XYZ geometry.
 
-    When ``charge`` is ``None`` (the default), bond determination tries 0,
-    +1, -1, +2, and -2 in that order. Supplying a charge restricts bond
-    determination to that charge, without optimizing the geometry.
+    Uses shepherd-score's ``get_mol_from_atom_pos``, the same conversion that
+    ``ConditionalEvalPipeline`` applies.
+    When neither ``charge`` nor ``expected_charge`` is given, bond determination
+    tries 0, +1, -1, +2, and -2 in that order.
 
     Arguments
     ---------
     sample : dict
         ShEPhERD output dictionary with x1 containing atoms and positions.
     charge : int, optional
-        Fixed molecular charge for bond determination. If omitted, infer a
-        workable charge by trying 0, +1, -1, +2, and -2.
+        Fixed molecular charge for bond determination; no other charge is tried.
+    expected_charge : int or sequence of int, optional
+        If an int (for example the conditioning charge), it is tried first,
+        followed by the default order 0, +1, -1, +2, -2. If a sequence of ints
+        (e.g. ``[3, -3, 0]``), it replaces the default order and only those
+        charges are tried, in order. If None, the default order is used.
+        Ignored when ``charge`` is given.
 
     Returns
     -------
     Chem.Mol: RDKit molecule object or None if conversion fails.
     """
-    if 'x1' not in sample:
-        logging.warning("No atom data (x1) found in sample")
-        return None
-
     try:
-        # extract atoms and their positions from x1
-        atoms, positions = _clean_dummy_atom_arrays(sample['x1']['atoms'], sample['x1']['positions'])
-
-        # create XYZ format string
-        xyz = f'{len(atoms)}\n\n'
-        for a in range(len(atoms)):
-            atomic_number = int(atoms[a])
-            position = positions[a]
-            symbol = Chem.Atom(atomic_number).GetSymbol()
-            xyz += f'{symbol} {position[0]:.3f} {position[1]:.3f} {position[2]:.3f}\n'
-
-        # create molecule from XYZ block
-        mol = Chem.MolFromXYZBlock(xyz)
-        if mol is None:
-            logging.warning("Failed to create molecule from XYZ block")
+        arrays = _sample_atoms_and_positions(sample)
+        if arrays is None:
             return None
-
-        mol_final, _ = _determine_bonds_and_validate(mol, charge=charge)
-        return mol_final
-
+        atoms, positions = arrays
+        mol, _, _ = get_mol_from_atom_pos(
+            atoms=atoms,
+            positions=positions,
+            expected_charge=[int(charge)] if charge is not None else expected_charge,
+        )
+        return mol
     except Exception as e:
         logging.warning(f"Error creating molecule: {e}")
         return None
 
 
-def _determine_bonds_and_validate(mol, charge: int | None = None):
-    """
-    Determine and validate bonds for an RDKit molecule from XYZ coordinates.
-
-    If ``charge`` is omitted, try the common charge states used by the general
-    inference converter. If supplied, try only that fixed charge.
-
-    Returns
-    -------
-    tuple[Chem.Mol | None, str | None]:
-        (mol_with_bonds, smiles) or (None, None) if it fails.
-    """
-    mol_final = None
-    charges_to_try = [0, 1, -1, 2, -2] if charge is None else [charge]
-    for candidate_charge in charges_to_try:
-        mol_copy = deepcopy(mol)
-        try:
-            rdDetermineBonds.DetermineBonds(
-                mol_copy, charge=candidate_charge, embedChiral=True
-            )
-            logging.debug(
-                "Bond determination successful with charge %s", candidate_charge
-            )
-            mol_final = mol_copy
-            break
-        except Exception as e:
-            logging.debug(f"Bond determination failed with charge {charge}: {e}")
-            continue
-
-    if mol_final is None:
-        return None, None
-
-    # validate molecule
-    try:
-        if _has_radicals(mol_final):
-            logging.warning("Rejecting molecule with radicals")
-            return None, None
-        mol_final.UpdatePropertyCache()
-        Chem.GetSymmSSSR(mol_final)
-    except Exception as e:
-        logging.warning(f"Molecule validation failed: {e}")
-        return None, None
-
-    try:
-        smiles = Chem.MolToSmiles(mol_final)
-    except Exception as e:
-        logging.warning(f"SMILES generation failed: {e}")
-        return None, None
-
-    if '.' in smiles:
-        logging.warning("Molecule is a fragment")
-        return None, None
-
-    return mol_final, smiles
+def _sample_atoms_and_positions(sample) -> tuple[np.ndarray, np.ndarray] | None:
+    """Atomic numbers and coordinates from a sample's ``x1``, dummy atoms dropped."""
+    if 'x1' not in sample:
+        logging.warning("No atom data (x1) found in sample")
+        return None
+    return _clean_dummy_atom_arrays(
+        np.asarray(sample['x1']['atoms']), np.asarray(sample['x1']['positions'])
+    )
 
 
 def _has_radicals(mol: Chem.Mol | None) -> bool:
@@ -377,8 +349,9 @@ def create_rdkit_molecule_xtb_optimized(
     Create an RDKit molecule from ShEPhERD output with xtb at a fixed charge.
 
     Unlike :func:`mol_charges_from_sample`, xtb is run at ``charge``
-    (default 0) rather than inferring charge from the xyz. If xtb fails
-    (e.g. strained geometry):
+    (default 0) rather than inferring charge from the xyz. Bonds are assigned
+    with shepherd-score's conversion at that charge, as in
+    ``ConditionalEvalPipeline``. If xtb fails (e.g. strained geometry):
       1. Determine bonds from the raw coordinates
       2. Pre-relax with MMFF94/UFF force field to fix clashes
       3. Retry xtb on the relaxed geometry
@@ -398,25 +371,15 @@ def create_rdkit_molecule_xtb_optimized(
     -------
     Chem.Mol: RDKit molecule object or None if conversion fails.
     """
-    if 'x1' not in sample:
-        logging.warning("No atom data (x1) found in sample")
-        return None
-
     try:
-        # extract atoms and their positions from x1
-        atoms, positions = _clean_dummy_atom_arrays(sample['x1']['atoms'], sample['x1']['positions'])
-
-        # create XYZ format string
-        xyz = f'{len(atoms)}\n\n'
-        for a in range(len(atoms)):
-            atomic_number = int(atoms[a])
-            position = positions[a]
-            symbol = Chem.Atom(atomic_number).GetSymbol()
-            xyz += f'{symbol} {position[0]:.3f} {position[1]:.3f} {position[2]:.3f}\n'
+        arrays = _sample_atoms_and_positions(sample)
+        if arrays is None:
+            return None
+        atoms, positions = arrays
+        xyz = write_xyz_file(atoms, positions)
 
         # --- Step 1: try xtb directly on raw coordinates ---
         xtb_succeeded = False
-        # print("Optimizing conformer with xtb...")
         try:
             xyz_block_post_opt, _, _ = optimize_conformer_with_xtb_from_xyz_block(
                 xyz, solvent=solvent, num_cores=num_processes,
@@ -431,13 +394,10 @@ def create_rdkit_molecule_xtb_optimized(
         if not xtb_succeeded:
             logging.info("Attempting force field pre-relaxation before retrying xtb...")
 
-            # determine bonds from raw XYZ so force field has connectivity
-            raw_mol = Chem.MolFromXYZBlock(xyz)
-            if raw_mol is None:
-                logging.warning("Failed to create molecule from raw XYZ block")
-                return None
-
-            mol_with_bonds, _ = _determine_bonds_and_validate(raw_mol, charge=charge)
+            # determine bonds from raw coordinates so the force field has connectivity
+            mol_with_bonds, _, _ = get_mol_from_atom_pos(
+                atoms=atoms, positions=positions, expected_charge=[charge],
+            )
             if mol_with_bonds is None:
                 logging.warning("Could not determine bonds from raw coordinates")
                 return None
@@ -446,7 +406,7 @@ def create_rdkit_molecule_xtb_optimized(
             if relaxed_xyz is not None:
                 # retry xtb on force-field-relaxed geometry
                 try:
-                    print("Retrying xtb on force-field-relaxed geometry...")
+                    logging.info("Retrying xtb on force-field-relaxed geometry...")
                     xyz_block_post_opt, _, _ = optimize_conformer_with_xtb_from_xyz_block(
                         relaxed_xyz, solvent=solvent, num_cores=num_processes,
                         charge=charge)
@@ -466,17 +426,10 @@ def create_rdkit_molecule_xtb_optimized(
                 xyz_block_post_opt = xyz
 
         # --- Step 3: build final molecule from best available coordinates ---
-        mol = Chem.MolFromXYZBlock(xyz_block_post_opt)
-        if mol is None:
-            logging.warning("Failed to create molecule from XYZ block")
-            return None
-
-        mol_final, smiles = _determine_bonds_and_validate(mol, charge=charge)
+        mol_final = extract_mol_from_xyz_block(xyz_block=xyz_block_post_opt, charge=charge)
         if mol_final is None:
             logging.warning("Bond determination / validation failed")
             return None
-
-        logging.debug(f"Generated SMILES: {smiles}")
         return mol_final
 
     except Exception as e:

@@ -362,9 +362,8 @@ def _ff_relax_mol(mol, max_iters=500):
             logging.warning(f"Force field relaxation failed entirely: {e}")
             return None
 
-    # remove Hs and convert back to XYZ block
-    mol_noh = Chem.RemoveHs(mol_h)
-    xyz_block = Chem.MolToXYZBlock(mol_noh)
+    # Convert back to XYZ block
+    xyz_block = Chem.MolToXYZBlock(mol_h)
     return xyz_block
 
 

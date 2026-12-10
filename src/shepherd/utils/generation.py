@@ -323,3 +323,5 @@ class PendingReference:
     pipeline_kwargs: dict | None
     offset: np.ndarray | None
     n_samples: int
+    # Charge tried first when converting samples to molecules (None: default order)
+    expected_charge: int | None = None

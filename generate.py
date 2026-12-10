@@ -24,6 +24,7 @@ Examples
 from __future__ import annotations
 
 import argparse
+import functools
 import math
 import multiprocessing as mp
 import os
@@ -981,29 +982,42 @@ def generate_for_reference(model, cond: Conditioning, modalities, args,
     return samples
 
 
-def convert_samples(samples, num_workers: int):
+def convert_samples(samples, num_workers: int, expected_charge: int | None = None):
     """Convert samples to RDKit molecules with no xTB at all.
 
     Deliberately not mol_charges_from_samples' fork pool: this also runs inside the
     per-reference workers of --parallel-over reference, where a nested daemonic pool is
     forbidden, so it spawns one only when it is the one doing the parallelism.
     """
+    convert = functools.partial(create_rdkit_molecule, expected_charge=expected_charge)
     if num_workers <= 1:
-        return [create_rdkit_molecule(sample) for sample in samples]
+        return [convert(sample) for sample in samples]
     chunksize = max(1, math.ceil(len(samples) / (num_workers * 4)))
     context = mp.get_context("spawn")
     with context.Pool(num_workers) as pool:
-        return list(pool.imap(create_rdkit_molecule, samples, chunksize=chunksize))
+        return list(pool.imap(convert, samples, chunksize=chunksize))
 
 
-def mols_from_samples(samples, args: argparse.Namespace, num_workers: int):
+def conversion_charge(model, profile: InteractionProfile, args: argparse.Namespace) -> int | None:
+    """The charge to try first when turning samples into molecules.
+    For charge-conditioned models: use the --charge value or the reference molecule's formal charge
+    Otherwise, use the default order (0, +1, -1, +2, -2)."""
+    if not model.params.get("charge_conditioning", {}).get("enabled", False):
+        return None
+    if args.charge is not None:
+        return int(args.charge)
+    return int(Chem.GetFormalCharge(profile.mol)) if profile.mol is not None else 0
+
+
+def mols_from_samples(samples, args: argparse.Namespace, num_workers: int,
+                      expected_charge: int | None = None):
     """Convert samples to molecules in the centered frame, per --sample-xtb.
 
     The returned list is aligned one-to-one with ``samples``, holding ``None`` where the
     conversion failed, so a molecule can still be named by the sample it came from.
     """
     if args.sample_xtb == "none":
-        return convert_samples(samples, num_workers)
+        return convert_samples(samples, num_workers, expected_charge)
     results = mol_charges_from_samples(
         samples,
         num_workers=num_workers,
@@ -1011,6 +1025,7 @@ def mols_from_samples(samples, args: argparse.Namespace, num_workers: int):
         xtb_optimize=args.sample_xtb == "relax",
         xtb_timeout=args.xtb_timeout,
         verbose=args.verbose,
+        expected_charge=expected_charge,
     )
     return [mol for mol, _ in results]
 
@@ -1057,7 +1072,7 @@ def finish_reference(task: PendingReference, args: argparse.Namespace,
             with (task.directory / "metrics_global.pkl").open("wb") as handle:
                 pickle.dump(series_global, handle)
         else:
-            mols = mols_from_samples(task.samples, args, num_workers)
+            mols = mols_from_samples(task.samples, args, num_workers, task.expected_charge)
 
         # keep the sample index
         kept = [(index, mol) for index, mol in enumerate(mols) if mol is not None]
@@ -1239,6 +1254,7 @@ def run(
 
             # Build shepherd-score pipeline kwargs since requires model.params. Evaluated
             # against the full profile (not cond.profile) for pharm subset scoring.
+            expected_charge = conversion_charge(model, profile, args)
             pipeline_kwargs = None
             if args.evaluate:
                 pipeline_kwargs = model.to_shepherd_score_inputs(
@@ -1247,6 +1263,8 @@ def run(
                     condition_modalities=modalities,
                     pharmacophore_prioritization=cond.eval_prioritization,
                 )
+                if expected_charge is not None:
+                    pipeline_kwargs["expected_charge"] = expected_charge
             pending.append(
                 PendingReference(
                     index=ref.index,
@@ -1259,6 +1277,7 @@ def run(
                         else np.asarray(profile.com_before_centering)
                     ),
                     n_samples=len(samples),
+                    expected_charge=expected_charge,
                 )
             )
         except Exception as error:

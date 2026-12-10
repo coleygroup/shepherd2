@@ -314,6 +314,80 @@ def restore_frame(mols, offset):
     ]
 
 
+def supported_atom_symbols(model) -> set[str]:
+    """Element symbols in the loaded checkpoint's x1 atom-type vocabulary.
+
+    ShEPhERD-2 Max (ZINC20) omits I, P and Si, which MOSES-aq supports.
+    """
+    atom_types = model.params["dataset"]["x1"]["atom_types"]
+    return {
+        symbol for symbol in atom_types
+        if isinstance(symbol, str) and symbol != "Dummy"
+    }
+
+
+def partition_scaffold_indices(
+    mol: Chem.Mol, indices, supported: set[str]
+) -> tuple[list[int], list[tuple[int, str]]]:
+    """Split scaffold atom indices into kept atoms and atoms the model cannot type.
+
+    A scaffold atom whose element is outside the checkpoint's x1 vocabulary has no
+    type to fix, so it is dropped entirely: neither its type nor its position enters
+    the condition atoms.
+
+    Returns
+    -------
+    tuple[list[int], list[tuple[int, str]]]:
+        (kept indices, dropped ``(index, element symbol)`` pairs)
+    """
+    kept, dropped = [], []
+    for index in indices:
+        symbol = mol.GetAtomWithIdx(int(index)).GetSymbol()
+        if symbol in supported:
+            kept.append(int(index))
+        else:
+            dropped.append((int(index), symbol))
+    return kept, dropped
+
+
+def drop_unsupported_scaffold_atoms(conditionings, model, model_name: str) -> None:
+    """Drop scaffold atoms whose element the checkpoint has no atom type for.
+
+    ShEPhERD-2 Max (ZINC20) carries no I, P or Si in its x1 vocabulary, so such an
+    atom has no type to fix and the sampler would fail on it. A reference left with
+    no scaffold falls back to plain interaction conditioning, as an empty
+    --scaffold-atoms entry does.
+
+    Mutates the Conditioning objects in place; their ``record`` keeps the scaffold
+    atoms as given, so resuming is still judged on the selection that was asked for
+    (a change of --model is already caught by GENERATION_SETTINGS).
+    """
+    supported = supported_atom_symbols(model)
+    for cond in conditionings:
+        if not cond.scaffold or cond.profile.condition_atoms is None:
+            continue
+        kept, dropped = partition_scaffold_indices(
+            cond.profile.mol, cond.profile.condition_atoms.inds, supported
+        )
+        if not dropped:
+            continue
+        print(
+            f"NOTE: reference {cond.ref_index} has --scaffold-atoms "
+            + ", ".join(f"{index} ({symbol})" for index, symbol in dropped)
+            + f" that the {model_name} atom-type vocabulary cannot type; "
+            "dropping them from the scaffold"
+        )
+        if kept:
+            cond.profile = cond.profile.with_condition_atoms(kept)
+        else:
+            cond.profile = replace(cond.profile, condition_atoms=None)
+            cond.scaffold = False
+            print(
+                f"NOTE: reference {cond.ref_index} has no scaffold atoms left; "
+                "generating it with plain interaction conditioning"
+            )
+
+
 @dataclass
 class PendingReference:
     index: int

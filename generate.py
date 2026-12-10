@@ -57,6 +57,7 @@ from shepherd.utils.generation import (
     chunk_node_counts,
     chunk_sizes,
     comparable_setting,
+    drop_unsupported_scaffold_atoms,
     has_molecules,
     load_chunk,
     modalities_for_json,
@@ -1113,6 +1114,9 @@ def load_generation_model(args: argparse.Namespace, conditionings):
             "--charge needs a charge-conditioned checkpoint; "
             f"{args.checkpoint or 'the default model'} is not"
         )
+    drop_unsupported_scaffold_atoms(
+        conditionings, model, str(args.checkpoint or args.model)
+    )
     return model
 
 

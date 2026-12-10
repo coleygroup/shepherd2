@@ -60,6 +60,13 @@ SCAFFOLD_PATHS = {
     "brics": DATA_DIR / "scaffold_atom_indices_brics.json",
     "random-hetero": DATA_DIR / "scaffold_atom_indices_random_hetero.json",
 }
+MODELS = ("mosesaq", "max")
+# run_config.json settings that must match for cached samples to be reused
+CACHE_KEYS = (
+    "model", "checkpoint", "test_path", "mode", "batch_size", "add_atoms", "add_pharms",
+    "fast", "scaffold_indices_path", "select_scaffold_on_the_fly",
+    "pharm_prioritization_path",
+)
 MOLECULE_IDX_COLUMN = "reference_index"
 
 
@@ -153,6 +160,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--add-atoms", type=int, default=0)
     parser.add_argument("--add-pharms", type=int, default=0)
     parser.add_argument("--batch-size", type=int, default=20)
+    parser.add_argument(
+        "--model", choices=MODELS, default="mosesaq",
+        help="ShEPhERD-2 (`mosesaq`) or ShEPhERD-2 Max (`max`), loaded when --checkpoint "
+             "is not given. Max targets each reference's formal charge (all MOSES "
+             "references are neutral).",
+    )
     parser.add_argument("--checkpoint", type=Path)
     parser.add_argument(
         "--fast", action="store_true",
@@ -169,7 +182,8 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--pharm-prioritization-path", type=Path, default=PRIORITY_PATH)
     parser.add_argument("--indices", type=int, nargs="+")
-    parser.add_argument("--overwrite", action="store_true")
+    parser.add_argument("--overwrite", action="store_true",
+                        help="Regenerate selected references using the same generation settings.")
     parser.add_argument("--verbose", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument(
         "--select-scaffold-on-the-fly",
@@ -235,7 +249,16 @@ def main() -> None:
         key: str(value) if isinstance(value, Path) else value
         for key, value in vars(args).items()
     }
-    (args.output_dir / "run_config.json").write_text(
+    config_path = args.output_dir / "run_config.json"
+    if config_path.exists():
+        previous = {"model": "mosesaq", **json.loads(config_path.read_text())}
+        for key in CACHE_KEYS:
+            if previous.get(key) != config.get(key):
+                raise ValueError(
+                    f"Generation setting {key!r} differs from the saved run. "
+                    "Choose a fresh --output-dir."
+                )
+    config_path.write_text(
         json.dumps(config, indent=2, sort_keys=True) + "\n"
     )
 
@@ -272,10 +295,12 @@ def main() -> None:
         prepared[index] = (mol, charges, profile, pp_mask)
 
     model = load_model(
+        model_type=args.model,
         local_checkpoint_path=str(args.checkpoint) if args.checkpoint else None,
         device=args.device,
         fast_inference=args.fast,
     )
+    charge_conditioned = bool(model.params.get("charge_conditioning", {}).get("enabled", False))
 
     failed = {}
     evaluation_work = []
@@ -358,6 +383,9 @@ def main() -> None:
                 pharmacophore_prioritization=eval_pharmacophore_prioritization,
                 partial_charges=charges,
             )
+            if charge_conditioned:
+                # Try the conditioned (reference formal) charge first when rebuilding molecules
+                pipeline_kwargs["expected_charge"] = int(Chem.GetFormalCharge(mol))
             evaluation_work.append(
                 (
                     index, pipeline_kwargs, rowwise_path, global_path,

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 import argparse
+import functools
 import tempfile
 import json
 import math
@@ -26,7 +27,11 @@ from tqdm import tqdm
 from shepherd import load_model
 from shepherd.extract import create_rdkit_molecule
 from shepherd.interaction_profile import InteractionProfile, extract_interaction_profile
-from shepherd.utils.generation import restore_frame
+from shepherd.utils.generation import (
+    partition_scaffold_indices,
+    restore_frame,
+    supported_atom_symbols,
+)
 
 if TYPE_CHECKING:
     from shepherd import ShepherdModel
@@ -40,11 +45,17 @@ SCAFFOLD_PATH = DATA_DIR / "interaction_atom_indices.json"
 PRIORITY_PATH = DATA_DIR / "interaction_pharm_prioritization.json"
 
 # Experimented conditioning modes
+MODELS = ("mosesaq", "max")
 MODES = (
     "conditional",
+    "scaffold",
     "pharm-priority",
     "pharm-priority-scaffold",
 )
+# Modes that fix reference scaffold atoms during denoising
+SCAFFOLD_MODES = ("scaffold", "pharm-priority-scaffold")
+# Modes that fix pharmacophores, with high-priority ones weighted by a mask
+PHARM_PRIORITY_MODES = ("pharm-priority", "pharm-priority-scaffold")
 # used for different combinations of added atoms and pharmacophores
 PATTERN_TOKENS = (
     "a0p0",
@@ -143,11 +154,17 @@ def convert_samples_to_mols(
     samples: list,
     eval_pool,
     eval_workers: int,
+    expected_charge: int | None = None,
 ) -> list[Chem.Mol | None]:
-    """Convert generated samples to RDKit molecules in parallel"""
+    """Convert generated samples to RDKit molecules in parallel.
+
+    Uses :func:`shepherd.extract.create_rdkit_molecule`, which applies shepherd-score's
+    conversion (as in ConditionalEvalPipeline): ``expected_charge`` is tried first,
+    then 0, +1, -1, +2, -2.
+    """
+    convert = functools.partial(create_rdkit_molecule, expected_charge=expected_charge)
     chunksize = max(1, math.ceil(len(samples) / (eval_workers * 4)))
-    return list(
-        eval_pool.imap(create_rdkit_molecule, samples, chunksize=chunksize))
+    return list(eval_pool.imap(convert, samples, chunksize=chunksize))
 
 
 def balanced_batch_repeats(num_samples: int, batch_size: int) -> list[int]:
@@ -209,6 +226,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--batch-size", type=int, default=50,
         help="Maximum generation batch size (actual balanced batches may be smaller)",
     )
+    parser.add_argument("--model", choices=MODELS, default="mosesaq",
+        help="ShEPhERD-2 (`mosesaq`) or ShEPhERD-2 Max (`max`). Charged references have "
+             "their ESP neutralized for mosesaq only; Max conditions on the true ESP and "
+             "the reference formal charge.",
+    )
     parser.add_argument("--device", choices=("cpu", "cuda"),
         default="cuda" if torch.cuda.is_available() else "cpu",
     )
@@ -251,7 +273,7 @@ def _generation_config(args: argparse.Namespace, batch_repeats: list[int]) -> di
             "batch_sizes": [
                 repeats * len(PATTERNS) for repeats in batch_repeats
             ],
-            "neutralize_esp": True,
+            "neutralize_esp": neutralize_esp(args.model),
             "output_format": "generate_results_per_reference_molecules_sdf",
         }
     )
@@ -271,9 +293,12 @@ def _check_existing_config(path: Path, config: dict) -> None:
         "scaffold_indices_path",
         "pharm_prioritization_path",
         "patterns",
+        "model",
         "neutralize_esp",
         "output_format",
     )
+    # Runs written before --model existed used mosesaq
+    previous.setdefault("model", "mosesaq")
     differences = [
         key for key in immutable_keys if previous.get(key) != config.get(key)
     ]
@@ -284,7 +309,15 @@ def _check_existing_config(path: Path, config: dict) -> None:
         )
 
 
-def _prepare_profile(record: Any, index: int) -> tuple[InteractionProfile, np.ndarray]:
+def neutralize_esp(model: str) -> bool:
+    """MOSES-aq was trained on neutral molecules, so charged reference ESPs are neutralized.
+    Max was trained on charged protomers and conditions on the reference formal charge."""
+    return model == "mosesaq"
+
+
+def _prepare_profile(
+    record: Any, index: int, *, neutralize: bool
+) -> tuple[InteractionProfile, np.ndarray]:
     """Prepare the interaction profile for a given record."""
     if not isinstance(record, (list, tuple)) or len(record) != 2:
         raise ValueError(f"reference {index} must be a (molblock, partial_charges) pair")
@@ -299,12 +332,12 @@ def _prepare_profile(record: Any, index: int) -> tuple[InteractionProfile, np.nd
             f"{mol.GetNumAtoms()} atoms"
         )
 
-    # Center the profile and neutralize charged reference ESPs
+    # Center the profile; neutralize charged reference ESP for MOSES-aq
     profile = extract_interaction_profile(
         mol,
         partial_charges=partial_charges,
         xtb_optimize=False,
-        neutralize_esp=True,
+        neutralize_esp=neutralize,
     )
     if profile is None:
         raise RuntimeError(f"reference {index} interaction-profile extraction failed")
@@ -323,10 +356,10 @@ def _generate_reference(
     """Generate molecules for a given reference profile."""
     condition = profile
     scaffold_conditioning = False
-    pharmacophore_conditioning = mode != "conditional"
+    pharmacophore_conditioning = mode in PHARM_PRIORITY_MODES
 
     # An empty scaffold falls back to normal interaction-profile conditioning
-    if mode == "pharm-priority-scaffold" and scaffold_indices:
+    if mode in SCAFFOLD_MODES and scaffold_indices:
         condition = profile.with_condition_atoms(scaffold_indices)
         scaffold_conditioning = True
 
@@ -387,7 +420,7 @@ def main() -> None:
 
     # Load only the metadata needed by the selected mode
     priorities = None
-    if args.mode != "conditional":
+    if args.mode in PHARM_PRIORITY_MODES:
         priorities = read_indexed_json(
             args.pharm_prioritization_path, "pharmacophore prioritizations"
         )
@@ -396,7 +429,7 @@ def main() -> None:
             raise ValueError(f"pharmacophore prioritizations missing indices: {missing}")
 
     scaffolds = None
-    if args.mode == "pharm-priority-scaffold":
+    if args.mode in SCAFFOLD_MODES:
         scaffolds = read_indexed_json(args.scaffold_indices_path, "scaffold indices")
         missing = [index for index in selected if index not in scaffolds]
         if missing:
@@ -418,9 +451,13 @@ def main() -> None:
         + " + ".join(str(repeats * len(PATTERNS)) for repeats in batch_repeats)
         + f" = {args.num_samples}"
     )
-    print("Automatically neutralizing charged reference ESPs")
+    if neutralize_esp(args.model):
+        print("Automatically neutralizing charged reference ESPs")
+    else:
+        print("Conditioning on the reference ESP and formal charge")
     print("Loading model...")
-    model = load_model(device=args.device)
+    model = load_model(args.model, device=args.device)
+    supported_symbols = supported_atom_symbols(model)
 
     # Generate each reference independently so completed work can be reused
     failed = {}
@@ -456,7 +493,9 @@ def main() -> None:
 
             try:
                 # Validate condition metadata against the extracted profile
-                profile, _ = _prepare_profile(records[index], index)
+                profile, _ = _prepare_profile(
+                    records[index], index, neutralize=neutralize_esp(args.model)
+                )
                 priority_mask = (
                     None
                     if priorities is None
@@ -471,13 +510,22 @@ def main() -> None:
                         scaffolds[index], profile.n_atoms, index
                     )
                 )
-                if (
-                    args.mode == "pharm-priority-scaffold"
-                    and not scaffold_indices
-                ):
+                # Drop scaffold atoms whose element the model cannot type
+                if args.mode in SCAFFOLD_MODES and scaffold_indices:
+                    scaffold_indices, dropped = partition_scaffold_indices(
+                        profile.mol, scaffold_indices, supported_symbols
+                    )
+                    if dropped:
+                        tqdm.write(
+                            f"Reference {index}: dropped scaffold atoms "
+                            + ", ".join(f"{i} ({sym})" for i, sym in dropped)
+                            + f" unsupported by the {args.model} model"
+                        )
+                if args.mode in SCAFFOLD_MODES and not scaffold_indices:
                     tqdm.write(
-                        f"Reference {index}: empty scaffold; using pharmacophore "
-                        "prioritization without scaffold conditioning"
+                        f"Reference {index}: empty scaffold; falling back to "
+                        "interaction-profile conditioning without scaffold "
+                        "conditioning"
                     )
 
                 generated = _generate_reference(
@@ -531,15 +579,21 @@ def main() -> None:
                 _, checkpoint_path, sdf_path = reference_paths(results_dir, index)
                 try:
                     generated = read_pickle(checkpoint_path)
-                    molecules = convert_samples_to_mols(
-                        generated,
-                        eval_pool,
-                        args.eval_workers,
-                    )
                     molblock, _ = records[index]
                     reference_mol = Chem.MolFromMolBlock(molblock, removeHs=False)
                     if reference_mol is None:
                         raise ValueError(f"reference {index} has an invalid molblock")
+                    # Max is conditioned on the reference formal charge, so try it first
+                    expected_charge = (
+                        int(Chem.GetFormalCharge(reference_mol))
+                        if args.model == "max" else None
+                    )
+                    molecules = convert_samples_to_mols(
+                        generated,
+                        eval_pool,
+                        args.eval_workers,
+                        expected_charge=expected_charge,
+                    )
                     # Sampling is in the centered profile frame; shift back so
                     # the SDF overlays the original reference coordinates.
                     ref_com = np.mean(reference_mol.GetConformer().GetPositions(), axis=0)

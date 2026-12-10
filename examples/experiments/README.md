@@ -12,17 +12,19 @@ While the basic operations for interaction-conditioned generation and compositio
 #### MOSES
 [run_moses_benchmark.py](run_moses_benchmark.py): 20 samples for each of 100 MOSES-aq references.
 
+Add `--model max` and choose a separate output directory to run any mode with ShEPhERD-2 Max. All MOSES-aq references are neutral, so Max targets a net charge of zero.
+
 ```bash
 # Interaction-conditioned generation
 python examples/experiments/run_moses_benchmark.py \
     --mode conditional --output-dir out/moses_conditional
 
 python examples/experiments/run_moses_benchmark.py \
-    --mode conditional --output-dir out/moses_conditional \
+    --mode conditional --output-dir out/moses_conditional_add4_atoms_2_pharms \
     --add-atoms 4 --add-pharms 2
 
 python examples/experiments/run_moses_benchmark.py \
-    --mode conditional --output-dir out/moses_conditional \
+    --mode conditional --output-dir out/moses_conditional_add8_atoms_4_pharms \
     --add-atoms 8 --add-pharms 4
 
 # Pharmacophore conditioned generation
@@ -46,7 +48,7 @@ python examples/experiments/run_moses_benchmark.py \
 #### MolGenBench
 [run_molgenbench_generate.py](run_molgenbench_generate.py): 200 samples for each of 600 MolGenBench references.
 
-Automatically loads data from [molgenbench/](/data/conformers/molgenbench/).
+Automatically loads data from [molgenbench/](/data/conformers/molgenbench/). With the default `--model mosesaq`, charged references have their ESP neutralized because MOSES-aq was trained on neutral molecules. With `--model max`, we do *not* neutralize the ESP and we condition on the reference's formal charge.
 
 ```bash
 # Ligand-based: Sh+E+Ph
@@ -60,6 +62,14 @@ python examples/experiments/run_molgenbench_generate.py \
 # Structure-based: Sh+E+IPh+IA
 python examples/experiments/run_molgenbench_generate.py \
   --mode pharm-priority-scaffold --output-dir out/molgenbench_pharm_priority_scaffold
+
+# Structure-based: Sh+E+Ph+IA
+python examples/experiments/run_molgenbench_generate.py \
+  --mode scaffold --output-dir out/molgenbench_scaffold
+
+# ShEPhERD-2 Max (any mode)
+python examples/experiments/run_molgenbench_generate.py \
+  --model max --mode conditional --output-dir out/molgenbench_conditional_max
 ```
 
 ### Interaction conditioned composition

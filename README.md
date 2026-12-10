@@ -99,7 +99,7 @@ profile = samples[0].to_interaction_profile()
 ## Training and inference data
 `data/conformers/` contains the relevant 3D structures, scaffold indices, and pharmacophore prioritization masks used for model evaluation and case studies. Generally, 3D molecular structures are stored as pickle files containing a list of tuples of (molblock, partial charges).
 
-The training data formatted as `.h5` files can be accessed on [Zenodo](https://doi.org/10.5281/zenodo.22675705).
+The training datasets (MOSES-aq for *ShEPhERD-2* and ZINC20 for *ShEPhERD-2 Max*) formatted as `.h5` files can be accessed on [Zenodo](https://doi.org/10.5281/zenodo.22675705). The code used to generate the ZINC20 dataset for *ShEPhERD-2 Max* is available at [coleygroup/zinc20](https://github.com/coleygroup/zinc20).
 
 ## Training
 

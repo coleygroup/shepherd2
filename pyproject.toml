@@ -23,7 +23,7 @@ dependencies = [
     "omegaconf",
     "h5py",
     "meeko",
-    "shepherd-score>=1.4",
+    "shepherd-score>=1.4.1",
 ]
 
 [project.urls]

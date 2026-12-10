@@ -43,7 +43,9 @@ xTB is required and is not pip-installable. If you run into issues with the cond
 
 Here, we demonstrate the most straightforward application of interaction-conditioned generation with ShEPhERD-2. Full tutorials can be found in [examples/tutorials](examples/tutorials/).
 
-The trained weights are hosted on [Hugging Face](https://huggingface.co/kabeywar/shepherd2) and are downloaded automatically on first use.
+Two model variants are supported: *ShEPhERD-2* and *ShEPhERD-2 Max* which vary by training distribution and elemental coverage. *ShEPhERD-2* was trained on the 1.6M neutral molecules from MOSES while *ShEPhERD-2 Max* was trained on 101.2M protomers from ZINC20 and supports charge conditioning. For details please reference the [model cards](docs/model_cards.md).
+
+Public weights are hosted on [Hugging Face](https://huggingface.co/kabeywar/shepherd2) and are downloaded automatically on first use.
 
 ### CLI
 
@@ -118,7 +120,10 @@ Key options (see `python generate.py --help` for all options):
 
 | Option | Description |
 |---|---|
+| **Model** | |
+| `--model` | `mosesaq` or `max` (default `mosesaq`) |
 | **Conditioning** | |
+| `--charge` | Target net charge for Max. Defaults to the reference formal charge when available, otherwise zero. |
 | `--condition all\|shape\|esp\|pharm` | Repeat to combine; default `all`. |
 | `--scaffold-atoms JSON` | Atom indices to fix during generation (`--sdf` or `--molblock-charges` only). |
 | `--pharm-mode MODE` | `pharm-full`: fix all; `pharm-priority`: fix selected, inpaint rest; `pharm-priority-only`: fix selected and drop rest. |

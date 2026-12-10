@@ -291,6 +291,8 @@ class LightningModule(pl.LightningModule):
                 input_dict['x1']['decoder']['is_diffused_atom'] = x1_data.is_diffused_atom
 
             input_dict['x1']['decoder']['sigma'] = x1_data.sigma
+            if self.params.get('charge_conditioning', {}).get('enabled', False):
+                input_dict['x1']['decoder']['net_charge'] = x1_data.net_charge
             input_dict['x1']['decoder']['x_clean'] = x1_data.x
             input_dict['x1']['decoder']['pos_clean'] = x1_data.pos
             input_dict['x1']['decoder']['bond_edge_x_clean'] = bond_edge_x_clean

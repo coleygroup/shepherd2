@@ -2,18 +2,17 @@
 Model loader for ShEPhERD-2.
 """
 from pathlib import Path
-from typing import Literal
 
 import torch
 
 from shepherd.lightning_module import LightningModule
 from shepherd.shepherd_model import ShepherdModel
 
-from .checkpoint_manager import get_checkpoint_path
+from .checkpoint_manager import ModelType, get_checkpoint_path
 
 
 def load_model(
-    model_type: Literal['mosesaq'] = 'mosesaq',
+    model_type: ModelType = 'mosesaq',
     local_checkpoint_path: str | None = None,
     cache_dir: str | None = None,
     force_download: bool = False,
@@ -26,7 +25,9 @@ def load_model(
     Arguments
     ---------
     model_type: Type of model to load
-        - 'mosesaq': trained on MOSES-aq dataset
+        - 'mosesaq': ShEPhERD-2, trained on MOSES-aq (default)
+        - 'max' (alias 'zinc'): ShEPhERD-2 Max, trained on ZINC20 with net-charge
+          conditioning.
     local_checkpoint_path: Path to a local checkpoint file (bypasses HF download)
     cache_dir: Directory to cache downloaded checkpoints (None uses default HF cache)
     force_download: Whether to force download even if cached checkpoint exists
@@ -51,6 +52,9 @@ def load_model(
     ...     batch_size=10, N_x1=profile.n_atoms, N_x4=profile.n_pharms, condition=ref_profile,
     ... )
 
+    >>> # Load ShEPhERD-2 Max
+    >>> model = load_model('max')
+
     >>> # Load training-resume checkpoint
     >>> model = load_model(inference_only=False)
 
@@ -73,7 +77,7 @@ def load_model(
             model_pl.eval()
             model_pl.model.device = device_obj
 
-            print(f"Successfully loaded {model_type} model from local checkpoint.")
+            print(f"Successfully loaded model from local checkpoint {local_checkpoint_path}")
             return ShepherdModel(model_pl, checkpoint_path=local_checkpoint_path)
         except Exception as e:
             raise RuntimeError(f"Failed to load model from local checkpoint: {str(e)}") from e

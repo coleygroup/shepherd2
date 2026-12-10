@@ -83,8 +83,12 @@ def _prepare_edm_model_input(
     x1_is_diffused_atom: torch.Tensor | None = None,
     x4_is_diffused_pharm: torch.Tensor | None = None,
     scaffold_task: torch.Tensor | None = None,
+    net_charge: torch.Tensor | None = None,
 ) -> dict:
-    """Build the model input_dict for ShEPhERD--2."""
+    """Build the model input_dict for ShEPhERD-2.
+
+    ``net_charge`` (B,) sets the target net charge for charge-conditioned models (default: 0).
+    """
     if isinstance(sigma, (int, float)):
         sigma_batch = torch.full((batch_size,), float(sigma), dtype=dtype, device=device)
     else:
@@ -98,6 +102,8 @@ def _prepare_edm_model_input(
         x4_is_diffused_pharm = ~x4_virtual_node_mask
     if scaffold_task is None:
         scaffold_task = torch.zeros((batch_size,), dtype=torch.bool, device=device)
+    if net_charge is None:
+        net_charge = torch.zeros((batch_size,), dtype=dtype)
 
     input_dict = {
         'device': device,
@@ -112,6 +118,7 @@ def _prepare_edm_model_input(
                 'virtual_node_mask': x1_virtual_node_mask.to(device),
                 'is_diffused_atom': x1_is_diffused_atom.to(device),
                 'scaffold_task': scaffold_task.to(device),
+                'net_charge': net_charge.to(device=device, dtype=dtype),
                 'sigma': sigma_batch,
             },
         },
@@ -183,6 +190,7 @@ def _edm_ode_step(
     scaffold_task: torch.Tensor | None = None,
     anchor_frame_active: bool = False,
     include_x0_pred: bool = False,
+    net_charge: torch.Tensor | None = None,
 ) -> tuple[dict, dict]:
     """Single EDM step.
 
@@ -211,6 +219,7 @@ def _edm_ode_step(
         x3_pos_t, x3_x_t, x3_batch, x3_virtual_node_mask,
         x4_pos_t, x4_direction_t, x4_x_t, x4_batch, x4_virtual_node_mask,
         x1_is_diffused_atom, x4_is_diffused_pharm, scaffold_task,
+        net_charge=net_charge,
     )
     with torch.no_grad():
         _, output_dict = model_pl.model.forward(input_dict)
@@ -435,6 +444,7 @@ def _edm_denoising_step(
     scaffold_task: torch.Tensor | None = None,
     anchor_frame_active: bool = False,
     include_x0_pred: bool = False,
+    net_charge: torch.Tensor | None = None,
 ) -> dict:
     """
     One EDM denoising step (Euler ODE): thin wrapper around _edm_ode_step; returns only next_state.
@@ -451,6 +461,7 @@ def _edm_denoising_step(
         scaffold_task,
         anchor_frame_active=anchor_frame_active,
         include_x0_pred=include_x0_pred,
+        net_charge=net_charge,
     )
     return next_state
 
@@ -549,6 +560,7 @@ def generate_edm_unconditional(
     S_churn: float = 40.0,
     S_noise: float = 1.0,
     use_2nd_order_correction: bool = False,
+    net_charge: torch.Tensor | None = None,
 ) -> list[GeneratedSample]:
     """
     EDM unconditional generation. Default is to use predict-renoise (shepherd_pred=True) mode.
@@ -612,6 +624,7 @@ def generate_edm_unconditional(
                 x4_is_diffused_pharm,
                 scaffold_task,
                 include_x0_pred=store_trajectories_x0,
+                net_charge=net_charge,
             )
         else:
             # Stochastic path: churn (optional) + ODE step + optional 2nd-order correction
@@ -659,6 +672,7 @@ def generate_edm_unconditional(
                 x4_is_diffused_pharm,
                 scaffold_task,
                 include_x0_pred=store_trajectories_x0,
+                net_charge=net_charge,
             )
 
             if use_2nd_order_correction and sigma_next > 0:
@@ -675,6 +689,7 @@ def generate_edm_unconditional(
                     x4_is_diffused_pharm,
                     scaffold_task,
                     include_x0_pred=False,
+                    net_charge=net_charge,
                 )
                 d_sigma_2 = sigma_next - sigma_cur_step
                 half = 0.5 * d_sigma_2
@@ -1135,6 +1150,7 @@ def generate_edm_conditional(
     S_noise: float = 1.0,
     use_2nd_order_correction: bool = False,
     recenter_offset: 'np.ndarray | None' = None,
+    net_charge: torch.Tensor | None = None,
 ) -> list[GeneratedSample]:
     """
     EDM conditional generation.
@@ -1142,10 +1158,6 @@ def generate_edm_conditional(
     Default is to use predict-renoise (shepherd_pred=True) mode and uses inpainting
     for conditional generation (replacement guidance).
     x_next = D_theta(x_curr) + noise*sigma_next
-
-    When ``property_cfg`` is provided (same structure as ``generate`` builds),
-    is True and ``cfg_weight`` is non-zero, classifier-free guidance uses two forward
-    passes per step (masked-off vs masked-on properties), matching ``_inference_step``.
     """
     params = model_pl.params
     N_x2 = params['dataset']['x2']['num_points']
@@ -1344,6 +1356,7 @@ def generate_edm_conditional(
                 scaffold_task,
                 anchor_frame_active=anchor_frame_active,
                 include_x0_pred=store_trajectories_x0,
+                net_charge=net_charge,
             )
         else:
             gamma_i = 0.0
@@ -1427,6 +1440,7 @@ def generate_edm_conditional(
                 scaffold_task,
                 anchor_frame_active=anchor_frame_active,
                 include_x0_pred=store_trajectories_x0,
+                net_charge=net_charge,
             )
 
             if use_2nd_order_correction and sigma_next > 0 and not shepherd_pred:
@@ -1443,6 +1457,7 @@ def generate_edm_conditional(
                     scaffold_task,
                     anchor_frame_active=anchor_frame_active,
                     include_x0_pred=False,
+                    net_charge=net_charge,
                 )
                 d_sigma_2 = sigma_next - sigma_cur_step
                 half = 0.5 * d_sigma_2
@@ -1501,6 +1516,7 @@ def generate_edm_conditional(
                 scaffold_task,
                 anchor_frame_active=anchor_frame_active,
                 include_x0_pred=store_trajectories_x0,
+                net_charge=net_charge,
             )
 
         if store_trajectories:

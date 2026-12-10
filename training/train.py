@@ -20,13 +20,13 @@ from shepherd.data_utils.datamodule import ResumableDataModule
 from training.parameters.loader import load_params
 
 
-VALIDATION_DISTRIBUTIONS_PATH = (
-    Path(__file__).resolve().parents[1]
-    / "data"
-    / "conformers"
-    / "distributions"
-    / "atom_pharm_count.npz"
-)
+VALIDATION_DISTRIBUTIONS_DIR = Path(__file__).resolve().parents[1] / "data" / "conformers" / "distributions"
+
+# Supported `data` config keys -> (count-distribution archive, key) for validation sampling
+VALIDATION_DISTRIBUTIONS = {
+    "MOSES_aq_HDF5": (VALIDATION_DISTRIBUTIONS_DIR / "atom_pharm_count.npz", "moses_aq"),
+    "ZINC20": (VALIDATION_DISTRIBUTIONS_DIR / "zinc20_atom_pharm_count.npz", "zinc20"),
+}
 
 
 class SaveWandbRunIDCallback(pl.Callback):
@@ -117,17 +117,17 @@ def main():
     if data_dir is None:
         parser.error("Set `data_dir` in the config or pass --data-dir")
 
-    if params["data"] == "MOSES_aq_HDF5":
-        data_dir = Path(data_dir).expanduser()
-        distribution_key = "moses_aq"
-    else:
-        raise ValueError(f"Invalid data type: {params['data']}")
+    if params["data"] not in VALIDATION_DISTRIBUTIONS:
+        raise ValueError(f"Invalid data type: {params['data']}. Expected one of {sorted(VALIDATION_DISTRIBUTIONS)}")
+    data_dir = Path(data_dir).expanduser()
+    distribution_path, distribution_key = VALIDATION_DISTRIBUTIONS[params["data"]]
 
-    with np.load(VALIDATION_DISTRIBUTIONS_PATH) as distribution_archive:
+    with np.load(distribution_path) as distribution_archive:
         distributions = distribution_archive[distribution_key]
 
     train_dataset = HeteroDatasetHDF5(
         hdf5_data_dir=data_dir,
+        surface_cache_dir=params["dataset"].get("surface_cache_dir"),
         **dataset_params,
     )
 
@@ -237,7 +237,7 @@ def main():
         logger=loggers or None,
         default_root_dir=output_dir,
         accelerator="gpu" if (params["training"]["num_gpus"] >= 1 and cuda_available) else "cpu",
-        max_epochs=50,
+        max_epochs=params["training"].get("max_epochs", 50),
         gradient_clip_val=gradient_clip_val,
         accumulate_grad_batches=accumulate_grad_batches,
         log_every_n_steps=params["training"]["log_every_n_steps"],

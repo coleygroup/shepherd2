@@ -16,6 +16,7 @@ from shepherd.inference.noise import (
 )
 from shepherd.inference.edm_sampler import generate_edm_unconditional, generate_edm_conditional, get_edm_sigma_schedule
 from shepherd.inference.steps import atomic_number_to_symbol_map
+from shepherd.inference.utils import _resolve_net_charge
 
 
 def _target_tensor_from_numpy(arr) -> torch.Tensor:
@@ -72,7 +73,7 @@ def generate(
     sigma_min: float | None = 0.001,
     rho: float | None = 7.0,
 
-    # parameters for EDM unconditional generation
+    # parameters for the EDM (shepherd_pred=False) sampler
     use_stochastic: bool = False,
     S_churn: float = 40.0,
     S_noise: float = 1.0,
@@ -84,6 +85,8 @@ def generate(
     verbose: bool = True,
     store_trajectories: bool = False,
     store_trajectories_x0: bool = False,
+    *,
+    charge: int | list[int] | None = None,
     ) -> list[GeneratedSample]:
     """
     Runs inference of ShEPhERD to sample `batch_size` number of molecules.
@@ -176,32 +179,42 @@ def generate(
         1: high priority (conditional), 0: low priority (inpainting): ex) [1, 1, 1, 0, 0]
         The length of the list must be equal to the number of pharmacophores in the profile.
 
+    charge : int | list[int] | None (default = None)
+        Target molecular net charge for charge-conditioned models (scalar for the batch or
+        one per sample). ``None`` defaults to the formal charge of ``condition.mol`` when
+        conditioning on an InteractionProfile with a mol, else neutral (0).
+
     num_steps : int (default = 400)
         Number of steps used for constructing the denoising noise schedule and sampling.
     early_stop_edm : int | float (default = 0.9)
         Number of EDM denoising steps to actually run. The full ``num_steps``
         schedule is still constructed; this only truncates the sampling loop.
         By default, we stop at 90% of the total number of steps for our default EDM parameters.
-        - ``-1``: no early stop (run all ``num_steps``)
-        - ``int``: run this many steps
-        - ``float`` in ``[0, 1]``: run ``int(early_stop_edm * num_steps)`` steps
+        - negative (e.g. ``-1``): run all ``num_steps``.
+        - ``int``: run this many steps.
+        - ``float`` in ``[0, 1]``: run ``int(early_stop_edm * num_steps)`` steps, so ``1``
+          runs one step and ``1.0`` runs all of them.
+        - ``float`` > 1: run ``int(early_stop_edm)`` steps.
+        A value that resolves to 0 steps or to more than ``num_steps`` raises a ValueError.
+    shepherd_pred : bool (default = True)
+        Use predict-renoise sampling: each step predicts the clean sample and adds noise
+        back at the next noise level. If False, take EDM ODE steps instead.
 
     sigma_max: float | None (default = 3.0)
         Controls the prior standard deviation.
     sigma_min: float | None (default = 0.001)
-        Controls the minimum standard deviation for the nonise schedule.
+        Controls the minimum standard deviation for the noise schedule.
     rho: float | None (default = 7.0)
         Controls the shape of the noise schedule.
         >1 denoises quickly with more timesteps concentrated close to sigma_min.
 
-    # parameters for EDM unconditional generation
+    # parameters for the EDM (shepherd_pred=False) sampler
     use_stochastic: bool (default = False)
-        Whether to use stochastic sampling for unconditional generation. Not necessary
-        for the shepherd_pred=True (predict-renoise) sampler.
+        Whether to use stochastic sampling (churn noise per EDM Algorithm 2).
     S_churn: float (default = 40.0)
-        Controls the strength of the churn noise for unconditional generation.
+        Controls the strength of the churn noise.
     S_noise: float (default = 1.0)
-        Controls the strength of the noise for unconditional generation.
+        Controls the strength of the noise.
 
     use_2nd_order_correction: bool (default = False)
         Whether to use 2nd order correction for the EDM denoising process.
@@ -220,7 +233,7 @@ def generate(
         {
         'x1': {
             'atoms': np.ndarray (N_x1,) of ints for atomic numbers.
-            'bonds': np.ndarray of bond types between every atom pair.
+            'bonds': np.ndarray (N_x1 * (N_x1 - 1) / 2,) of bond types for each atom pair i < j.
             'positions': np.ndarray (N_x1, 3) Coordinates of atoms.
         },
         'x3': {
@@ -381,6 +394,8 @@ def generate(
 
     N_x4_counts = _normalize_node_counts("N_x4", N_x4, batch_size, unconditional=unconditional)
 
+    net_charge = _resolve_net_charge(charge, batch_size, params, condition=condition)
+
     if unconditional:
         return generate_edm_unconditional(
             model_pl, batch_size, N_x1, N_x4, num_steps,
@@ -396,6 +411,7 @@ def generate(
             rho=rho,
             shepherd_pred=shepherd_pred,
             early_stop_edm=early_stop_edm,
+            net_charge=net_charge,
         )
 
     ####### Defining inpainting targets ########
@@ -885,4 +901,5 @@ def generate(
         shepherd_pred=shepherd_pred,
         early_stop_edm=early_stop_edm,
         recenter_offset=recenter_offset,
+        net_charge=net_charge,
     )

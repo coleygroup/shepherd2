@@ -8,7 +8,7 @@ from torch_cluster import radius_graph
 
 from shepherd.model.egnn.egnn import EGNN, MultiLayerPerceptron, GaussianSmearing
 from shepherd.model.equiformer_v3_encoder import EquiformerV3
-from shepherd.model.equiformer_v3.models.equiformer_v3.transformer_block import FeedForwardNetwork
+from shepherd.model.equiformer_v3.models.equiformer_v3.transformer_block import FeedForwardNetwork, charge_adaln_modulate
 from shepherd.model.equiformer_v3.models.equiformer_v3.layer_norm import get_normalization_layer
 
 from shepherd.model.utils.add_virtual_edges_to_edge_index import add_virtual_edges_to_edge_index
@@ -158,6 +158,48 @@ class Model(torch.nn.Module):
         self.explicit_diffusion_variables = params['explicit_diffusion_variables']
         self.exclude_variables_from_decoder_heterogeneous_graph = params['exclude_variables_from_decoder_heterogeneous_graph']
         decoder_heterogeneous_variables = deepcopy([x_ for x_ in self.explicit_diffusion_variables if x_ not in self.exclude_variables_from_decoder_heterogeneous_graph])
+
+
+        # Net-charge conditioning: embed Q once, fuse with the joint noise levels into a per-variable
+        # context, and inject via (1) virtual-node l=0 features, (2) block AdaLN in each decoder
+        # encoder, and (3) AdaLN before each variable's denoising heads. (2) and (3) are zero-init.
+        charge_params = params.get('charge_conditioning', {})
+        self.charge_conditioning = bool(charge_params.get('enabled', False))
+        self.charge_context_channels = None
+        if self.charge_conditioning:
+            if 'x2' in self.explicit_diffusion_variables:
+                raise ValueError("charge_conditioning does not support explicit diffusion of x2")
+            for x_str in self.explicit_diffusion_variables:
+                if not (params['dataset'][x_str].get('add_virtual_node', False) and params[x_str]['decoder'].get('force_edges_to_virtual_nodes', False)):
+                    raise ValueError(f"charge_conditioning requires a virtual node with forced edges for {x_str}")
+
+            self.charge_scale = float(charge_params.get('charge_scale', 2.0))
+            if self.charge_scale <= 0:
+                raise ValueError(f"charge_conditioning.charge_scale must be positive, got {self.charge_scale}")
+            width = int(charge_params.get('context_channels', params['x1']['decoder']['node_channels']))
+            self.charge_context_channels = width
+
+            # Ordinal features (q, |q|, sign(q)) with q = Q / charge_scale
+            self.charge_conditioning_ordinal_embedding = nn.Sequential(
+                nn.Linear(3, width), nn.SiLU(), nn.Linear(width, width)
+            )
+            joint_time_width = sum(params[x_]['decoder']['time_embedding_size'] for x_ in self.explicit_diffusion_variables)
+            self.charge_conditioning_time_projections = nn.ModuleDict()
+            self.charge_conditioning_context_mlps = nn.ModuleDict()
+            self.charge_conditioning_vn_projections = nn.ModuleDict()
+            self.charge_conditioning_head_adapters = nn.ModuleDict()
+            for x_str in self.explicit_diffusion_variables:
+                num_channels = params[x_str]['decoder']['node_channels']
+                lmax = params[x_str]['decoder']['encoder']['lmax']
+                self.charge_conditioning_time_projections[x_str] = nn.Linear(joint_time_width, width)
+                self.charge_conditioning_context_mlps[x_str] = nn.Sequential(
+                    nn.Linear(3 * width, width), nn.SiLU(), nn.Linear(width, width)
+                )
+                self.charge_conditioning_vn_projections[x_str] = nn.Linear(width, num_channels)
+                adapter = nn.Linear(width, (lmax + 2) * num_channels)
+                nn.init.zeros_(adapter.weight)
+                nn.init.zeros_(adapter.bias)
+                self.charge_conditioning_head_adapters[x_str] = adapter
 
 
         # heterogeneous graph encoding (in decoder, before joint global code processing)
@@ -319,6 +361,7 @@ class Model(torch.nn.Module):
                 x1_decoder_encoder_params['edge_attr_input_channels'] if self.x1_bond_diffusion else 0
             )
             x1_decoder_encoder_kwargs.pop("edge_attr_channels", None)
+            x1_decoder_encoder_kwargs["charge_context_channels"] = self.charge_context_channels
             self.x1_decoder_encoder = EquiformerV3(
                     **self._equiformer_kwargs(x1_decoder_encoder_kwargs),
             )
@@ -455,6 +498,7 @@ class Model(torch.nn.Module):
             assert x3_decoder_encoder_params['input_sphere_channels'] == x3_decoder_encoder_params['num_channels']
             x3_decoder_encoder_kwargs = dict(x3_decoder_encoder_params)
             x3_decoder_encoder_kwargs["cutoff"] = x3_decoder_encoder_params['cutoff'] * self.scale_point_cloud
+            x3_decoder_encoder_kwargs["charge_context_channels"] = self.charge_context_channels
             self.x3_decoder_encoder = EquiformerV3(
                     **self._equiformer_kwargs(x3_decoder_encoder_kwargs),
             )
@@ -523,6 +567,7 @@ class Model(torch.nn.Module):
             assert x4_decoder_encoder_params['input_sphere_channels'] == x4_decoder_encoder_params['num_channels']
             x4_decoder_encoder_kwargs = dict(x4_decoder_encoder_params)
             x4_decoder_encoder_kwargs["cutoff"] = x4_decoder_encoder_params['cutoff'] * self.scale_point_cloud
+            x4_decoder_encoder_kwargs["charge_context_channels"] = self.charge_context_channels
             self.x4_decoder_encoder = EquiformerV3(
                     **self._equiformer_kwargs(x4_decoder_encoder_kwargs),
             )
@@ -573,7 +618,61 @@ class Model(torch.nn.Module):
 
     ######## Forward Pass ########
 
-    def forward_x1_decoder_encoder(self, input_dict, output_dict):
+    def forward_charge_conditioning(self, input_dict):
+        """Embed molecular net charge and build per-variable (charge, noise-level) contexts.
+
+        Requires input_dict['x1']['decoder']['net_charge'] of shape (B,) and c_noise per
+        explicit diffusion variable. Returns None if disabled; otherwise
+        {'charge_embedding': (B, C), 'contexts': {x_str: (B, C)}}.
+        """
+        if not self.charge_conditioning:
+            return None
+        net_charge = input_dict['x1']['decoder'].get('net_charge')
+        if net_charge is None:
+            raise ValueError("This model is charge-conditioned and requires input_dict['x1']['decoder']['net_charge'] of shape (B,).")
+        if net_charge.ndim != 1:
+            raise ValueError(f"Expected 1D net_charge of shape (B,), got shape {tuple(net_charge.shape)}.")
+
+        q = net_charge.to(device=self.device, dtype=self.dtype) / self.charge_scale
+        charge_embedding = self.charge_conditioning_ordinal_embedding(torch.stack((q, q.abs(), q.sign()), dim=-1))
+
+        joint_time_embedding = torch.cat([
+            fourier_embedding(getattr(self, f'{x_}_edm_sigma_projection')(input_dict[x_]['decoder']['c_noise']))
+            for x_ in self.explicit_diffusion_variables
+        ], dim = -1)
+
+        contexts = {}
+        for x_str in self.explicit_diffusion_variables:
+            time_embedding = self.charge_conditioning_time_projections[x_str](joint_time_embedding)
+            contexts[x_str] = self.charge_conditioning_context_mlps[x_str](
+                torch.cat((charge_embedding, time_embedding, charge_embedding * time_embedding), dim = -1)
+            )
+        return {'charge_embedding': charge_embedding, 'contexts': contexts}
+
+    def _charge_context_per_node(self, x_str, input_dict, charge_conditioning):
+        if charge_conditioning is None:
+            return None
+        return charge_conditioning['contexts'][x_str][input_dict[x_str]['decoder']['batch']]
+
+    def _add_charge_to_virtual_nodes(self, x_str, input_dict, x_embedding, charge_conditioning):
+        """Add the projected charge embedding in-place to virtual-node l=0 features of x_str."""
+        if charge_conditioning is None:
+            return
+        vn_charge = self.charge_conditioning_vn_projections[x_str](charge_conditioning['charge_embedding'])
+        vn_charge = vn_charge[input_dict[x_str]['decoder']['batch']]
+        virtual_node_mask = input_dict[x_str]['decoder']['virtual_node_mask'].unsqueeze(-1).to(vn_charge.dtype)
+        x_embedding[:, 0, :] = x_embedding[:, 0, :] + vn_charge * virtual_node_mask
+
+    def _charge_adapt_heads(self, x_str, input_dict, x_embedding, charge_conditioning):
+        """Apply charge AdaLN to the joint node embedding before x_str's denoising heads."""
+        if charge_conditioning is None:
+            return x_embedding
+        modulation = self.charge_conditioning_head_adapters[x_str](
+            self._charge_context_per_node(x_str, input_dict, charge_conditioning)
+        )
+        return charge_adaln_modulate(x_embedding, modulation, self.params[x_str]['decoder']['encoder']['lmax'])
+
+    def forward_x1_decoder_encoder(self, input_dict, output_dict, charge_conditioning=None):
 
         # initial node embeddings for the graph (for discrete or continuous atom features)
 
@@ -602,6 +701,7 @@ class Model(torch.nn.Module):
             x1_timestep_embedding_pernode = torch.where(is_scaffold, self.scaffold_task_time_embedding['x1'], x1_timestep_embedding_pernode)
         x_embedding[:, 0, :] = x_embedding[:, 0, :] + x1_timestep_embedding_pernode
         x_embedding[:, 1:, :].zero_()
+        self._add_charge_to_virtual_nodes('x1', input_dict, x_embedding, charge_conditioning)
 
 
         # 3D graph convolution (with Equiformer)
@@ -658,6 +758,7 @@ class Model(torch.nn.Module):
             edge_distance_vec,
             input_dict['x1']['decoder']['batch'],
             edge_attr = edge_attr,
+            charge_context = self._charge_context_per_node('x1', input_dict, charge_conditioning),
         )
 
         x1_decoder_encoder_nodes_embedding = x1_decoder_encoder_nodes
@@ -760,7 +861,7 @@ class Model(torch.nn.Module):
 
 
 
-    def forward_x3_decoder_encoder(self, input_dict, output_dict):
+    def forward_x3_decoder_encoder(self, input_dict, output_dict, charge_conditioning=None):
 
         # initial node embeddings for the surface cloud
 
@@ -799,6 +900,7 @@ class Model(torch.nn.Module):
             x3_timestep_embedding_pernode = x3_timestep_embedding[input_dict['x3']['decoder']['batch']]
         x_embedding[:, 0, :] = x_embedding[:, 0, :] + x3_timestep_embedding_pernode
         x_embedding[:, 1:, :].zero_()
+        self._add_charge_to_virtual_nodes('x3', input_dict, x_embedding, charge_conditioning)
 
 
         # 3D surface cloud convolution (with Equiformer)
@@ -833,6 +935,7 @@ class Model(torch.nn.Module):
             edge_distance,
             edge_distance_vec,
             input_dict['x3']['decoder']['batch'],
+            charge_context = self._charge_context_per_node('x3', input_dict, charge_conditioning),
         )
 
         x3_decoder_encoder_nodes_embedding = x3_decoder_encoder_nodes
@@ -853,7 +956,7 @@ class Model(torch.nn.Module):
 
 
 
-    def forward_x4_decoder_encoder(self, input_dict, output_dict):
+    def forward_x4_decoder_encoder(self, input_dict, output_dict, charge_conditioning=None):
         # initial node embeddings for the graph
 
         x = self._init_embedding(
@@ -868,6 +971,7 @@ class Model(torch.nn.Module):
         # insert vector directions as l=1 features
         x_embedding[:, 1:4, :] = input_dict['x4']['decoder']['direction'][..., None]
         x_embedding[:, 4:, :].zero_()
+        self._add_charge_to_virtual_nodes('x4', input_dict, x_embedding, charge_conditioning)
 
         # further embedding of l=0, l=1 input features
         x = self.x4_decoder_encoder_embedding_l1(x) # FeedForward
@@ -921,6 +1025,7 @@ class Model(torch.nn.Module):
             edge_distance,
             edge_distance_vec,
             input_dict['x4']['decoder']['batch'],
+            charge_context = self._charge_context_per_node('x4', input_dict, charge_conditioning),
         )
 
         x4_decoder_encoder_nodes_embedding = x4_decoder_encoder_nodes
@@ -1186,9 +1291,10 @@ class Model(torch.nn.Module):
 
 
 
-    def forward_x1_decoder_denoiser(self, input_dict, output_dict):
+    def forward_x1_decoder_denoiser(self, input_dict, output_dict, charge_conditioning=None):
 
         x1 = output_dict['x1']['decoder']['node_joint_embedding']
+        x1 = self._charge_adapt_heads('x1', input_dict, x1, charge_conditioning)
         x1_positions = input_dict['x1']['decoder']['pos']
 
         virtual_node_mask = input_dict['x1']['decoder']['virtual_node_mask']
@@ -1324,9 +1430,10 @@ class Model(torch.nn.Module):
 
 
 
-    def forward_x3_decoder_denoiser(self, input_dict, output_dict):
+    def forward_x3_decoder_denoiser(self, input_dict, output_dict, charge_conditioning=None):
 
         x3 = output_dict['x3']['decoder']['node_joint_embedding']
+        x3 = self._charge_adapt_heads('x3', input_dict, x3, charge_conditioning)
         virtual_node_mask = input_dict['x3']['decoder']['virtual_node_mask']
 
         x3_features_update = self.x3_decoder_denoiser_MLP(x3[:,0,:])
@@ -1383,9 +1490,10 @@ class Model(torch.nn.Module):
 
 
 
-    def forward_x4_decoder_denoiser(self, input_dict, output_dict):
+    def forward_x4_decoder_denoiser(self, input_dict, output_dict, charge_conditioning=None):
 
         x4 = output_dict['x4']['decoder']['node_joint_embedding']
+        x4 = self._charge_adapt_heads('x4', input_dict, x4, charge_conditioning)
         x4_positions = input_dict['x4']['decoder']['pos']
         # x4_directions = input_dict['x4']['decoder']['direction']
 
@@ -1652,15 +1760,18 @@ class Model(torch.nn.Module):
         # EDM scale network input
         input_dict, edm_context = self.edm_preconditioner(input_dict)
 
+        # Net-charge conditioning (None for unconditioned models)
+        charge_conditioning = self.forward_charge_conditioning(input_dict)
+
         # Embedding Modules
         if 'x1' in self.explicit_diffusion_variables:
-            output_dict = self.forward_x1_decoder_encoder(input_dict, output_dict)
+            output_dict = self.forward_x1_decoder_encoder(input_dict, output_dict, charge_conditioning)
         if 'x2' in self.explicit_diffusion_variables:
             output_dict = self.forward_x2_decoder_encoder(input_dict, output_dict)
         if 'x3' in self.explicit_diffusion_variables:
-            output_dict = self.forward_x3_decoder_encoder(input_dict, output_dict)
+            output_dict = self.forward_x3_decoder_encoder(input_dict, output_dict, charge_conditioning)
         if 'x4' in self.explicit_diffusion_variables:
-            output_dict = self.forward_x4_decoder_encoder(input_dict, output_dict)
+            output_dict = self.forward_x4_decoder_encoder(input_dict, output_dict, charge_conditioning)
 
         # Joint Module
             # - pass local messages within the heterogeneous graph of the explicit diffusion (decoder) variables
@@ -1679,13 +1790,13 @@ class Model(torch.nn.Module):
 
         # Denoising Modules
         if 'x1' in self.explicit_diffusion_variables:
-            output_dict = self.forward_x1_decoder_denoiser(input_dict, output_dict)
+            output_dict = self.forward_x1_decoder_denoiser(input_dict, output_dict, charge_conditioning)
         if 'x2' in self.explicit_diffusion_variables:
             output_dict = self.forward_x2_decoder_denoiser(input_dict, output_dict)
         if 'x3' in self.explicit_diffusion_variables:
-            output_dict = self.forward_x3_decoder_denoiser(input_dict, output_dict)
+            output_dict = self.forward_x3_decoder_denoiser(input_dict, output_dict, charge_conditioning)
         if 'x4' in self.explicit_diffusion_variables:
-            output_dict = self.forward_x4_decoder_denoiser(input_dict, output_dict)
+            output_dict = self.forward_x4_decoder_denoiser(input_dict, output_dict, charge_conditioning)
 
         # Predicts the clean structure
         output_dict = self.edm_postprocess(output_dict, edm_context)

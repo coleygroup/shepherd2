@@ -19,12 +19,18 @@ edm:
   sigma_data_pharm_one_hot: 0.27
   sigma_data_bond: 0.43
   scale_by_sigma_data: false
-  sigma_max: 2.0
+  sigma_max: 3.0
 use_ema: false
 x1_bond_diffusion: ${constants.diffuse_bonds}
 x1_formal_charge_diffusion: ${constants.diffuse_formal_charges}
 explicit_diffusion_variables: [x1, x3, x4]
 scaffold_conditioning: true
+# Net-charge conditioning (AdaLN on x1/x3/x4 decoders). Target net charge Q is scaled
+# as q = Q / charge_scale. Requires a virtual node with forced edges per diffused variable.
+charge_conditioning:
+  enabled: false
+  context_channels: 128
+  charge_scale: 2.0
 exclude_variables_from_decoder_heterogeneous_graph: []
 training:
   train_x1_denoising: true
@@ -57,6 +63,9 @@ training:
     validation_index: 1
   validation_conditional: false
 dataset:
+  # Optional directory of precomputed surfaces mirroring data_dir (surfaces_NNN.h5 <->
+  # molblock_charges_NNN.h5). null generates surfaces on the fly.
+  surface_cache_dir: null
   explicit_hydrogens: true
   probe_radius: 0.6
   compute_x1: true

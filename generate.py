@@ -7,6 +7,8 @@ interaction profile from each, conditionally generates samples, and writes the v
 molecules to one SDF per reference. Optionally scores the samples against the
 conditioning profile with shepherd-score's ConditionalEvalPipeline.
 
+Choose between ShEPhERD-2 (`mosesaq`) and ShEPhERD-2 Max (`max`) models with `--model`.
+
 Examples
 --------
     python generate.py --smiles CCO CCN --output-dir out/
@@ -31,7 +33,7 @@ import tempfile
 import traceback
 from functools import partial
 from pathlib import Path
-from typing import Callable
+from typing import Callable, get_args
 
 import numpy as np
 import pandas as pd
@@ -40,6 +42,7 @@ from rdkit import Chem, rdBase
 from tqdm import tqdm
 
 from shepherd import load_model
+from shepherd.loader.checkpoint_manager import ModelType
 from shepherd.extract import create_rdkit_molecule, mol_charges_from_samples
 from shepherd.interaction_profile import InteractionProfile, extract_interaction_profile
 from shepherd.utils.generation import (
@@ -98,6 +101,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("--model", choices=get_args(ModelType), default="mosesaq",
+        help="Checkpoint to load: ShEPhERD-2 (`mosesaq`) or ShEPhERD-2 Max (`max`).",
     )
 
     # Input sources
@@ -193,6 +199,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--batch-size", type=int,
         help="Samples per model call (default: min(50, --n-samples)). Tune to your GPU; "
         "see the batch-size table in the README.",
+    )
+    parser.add_argument("--charge", type=int,
+        help="Target molecular net charge (Max only; defaults to the reference formal charge)",
     )
 
     # post-generation work/evals
@@ -478,7 +487,7 @@ def load_references(args: argparse.Namespace) -> tuple[list[Reference], dict[str
         raise RuntimeError("No usable reference molecules were loaded")
 
     charged = [ref.index for ref in references if Chem.GetFormalCharge(ref.mol) != 0]
-    if charged and not args.neutralize_esp:
+    if charged and not args.neutralize_esp and args.charge is None and args.model in ("moses", "mosesaq") and not args.checkpoint:
         print(
             f"NOTE: {len(charged)} reference(s) carry a non-zero formal charge "
             f"(indices {charged}). The default MOSES-aq checkpoint was trained on neutral "
@@ -492,7 +501,7 @@ PROFILE_SETTINGS = ("seed", "solvent", "relax_references", "neutralize_esp")
 
 # settings for generation
 GENERATION_SETTINGS = PROFILE_SETTINGS + (
-    "n_samples", "checkpoint", "sample_xtb", "condition_com",
+    "n_samples", "checkpoint", "sample_xtb", "condition_com", "charge", "model",
 )
 
 
@@ -836,6 +845,7 @@ def check_generation_settings_change(args: argparse.Namespace, results_dir: Path
 
     current = {key: comparable_setting(getattr(args, key)) for key in GENERATION_SETTINGS}
     current["condition_modalities"] = modalities_for_json(modalities)
+    previous_config = {"model": "mosesaq", "charge": None, **previous_config}
     changed = {
         key: (previous_config[key], value) for key, value in current.items()
         if key in previous_config and previous_config[key] != value
@@ -921,6 +931,8 @@ def generate_for_reference(model, cond: Conditioning, modalities, args,
         "modalities": modalities_for_json(modalities),
         # a chunk trimmed to x1 cannot serve a resumed run that now wants full samples
         "full_samples": bool(args.save_samples),
+        **({"charge": args.charge} if args.charge is not None else {}),
+        **({"model": args.model} if args.model != "mosesaq" else {}),
         **cond.record,
     }
 
@@ -951,6 +963,7 @@ def generate_for_reference(model, cond: Conditioning, modalities, args,
             pharmacophore_conditioning=cond.pharm,
             pharmacophore_prioritization=cond.prioritization,
             condition_center_of_mass=args.condition_com,
+            charge=args.charge,
             verbose=False,
         )
         if not args.save_samples:
@@ -1060,6 +1073,7 @@ def finish_reference(task: PendingReference, args: argparse.Namespace,
 def load_generation_model(args: argparse.Namespace, conditionings):
     """Load the checkpoint and confirm it supports the conditioning this run asks for."""
     model = load_model(
+        model_type=args.model,
         device=args.device,
         local_checkpoint_path=str(args.checkpoint) if args.checkpoint else None,
         cache_dir=str(args.cache_dir) if args.cache_dir else None,
@@ -1071,6 +1085,11 @@ def load_generation_model(args: argparse.Namespace, conditionings):
         raise RuntimeError(
             "--scaffold-atoms needs a checkpoint trained with scaffold_conditioning=True; "
             f"{args.checkpoint or 'the default model'} was not"
+        )
+    if args.charge is not None and not model.params.get("charge_conditioning", {}).get("enabled", False):
+        raise RuntimeError(
+            "--charge needs a charge-conditioned checkpoint; "
+            f"{args.checkpoint or 'the default model'} is not"
         )
     return model
 

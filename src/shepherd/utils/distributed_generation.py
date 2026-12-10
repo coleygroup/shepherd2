@@ -42,6 +42,14 @@ def resolve_cuda_devices(devices: int | Sequence[int] | None) -> list[int]:
     return resolved
 
 
+# Generation arguments that may be per-sample sequences of length batch_size.
+_PER_SAMPLE_KWARGS = ("N_x1", "N_x4", "charge")
+
+
+def _is_per_sample_sequence(value: Any) -> bool:
+    return isinstance(value, (list, tuple)) or (isinstance(value, np.ndarray) and value.ndim > 0)
+
+
 def shard_generate_kwargs(
     generate_kwargs: dict[str, Any],
     num_workers: int,
@@ -57,9 +65,9 @@ def shard_generate_kwargs(
     quotient, remainder = divmod(total, worker_count)
     sizes = [quotient + (rank < remainder) for rank in range(worker_count)]
 
-    for name in ("N_x1", "N_x4"):
+    for name in _PER_SAMPLE_KWARGS:
         value = generate_kwargs.get(name)
-        if isinstance(value, list) and len(value) != total:
+        if _is_per_sample_sequence(value) and len(value) != total:
             raise ValueError(
                 f"{name} has {len(value)} entries but total batch_size is {total}"
             )
@@ -70,9 +78,9 @@ def shard_generate_kwargs(
     for rank, size in enumerate(sizes):
         local_kwargs = dict(generate_kwargs)
         local_kwargs["batch_size"] = size
-        for name in ("N_x1", "N_x4"):
+        for name in _PER_SAMPLE_KWARGS:
             value = local_kwargs.get(name)
-            if isinstance(value, list):
+            if _is_per_sample_sequence(value):
                 local_kwargs[name] = value[start:start + size]
         # A single progress bar remains useful; one per worker would interleave output.
         local_kwargs["verbose"] = requested_verbose and rank == 0

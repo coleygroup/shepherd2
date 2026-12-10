@@ -81,6 +81,25 @@ python examples/experiments/run_moses_composition_evals.py \
   --output-dir out/moses_composition
 ```
 
+### ZINC20 benchmark (net-charge conditioning)
+[run_zinc20_benchmark.py](run_zinc20_benchmark.py): full conditional generation (no scaffold or pharmacophore-prioritization modes) over `data/conformers/zinc20/zinc20_test_molblock_charges.pkl` with ShEPhERD-2 Max. Each reference's formal charge is passed both to `model.generate(charge=...)` and to shepherd-score as `expected_charge` (requires shepherd-score 1.4.1 or newer); `--no-charge-conditioning` turns both off. The combined results gain `ref_charge`, `charge_post_opt` and `charge_match`, and the charge/protomer evaluation below runs afterwards (default `--protomer-methods molscrub dimorphite_corrected`) unless `--skip-protomer-evals` is given.
+
+```bash
+python examples/experiments/run_zinc20_benchmark.py --output-dir out/zinc20_conditional
+# writes combined_results.pkl, combined_results_stats.json,
+# protomer_rowwise.pkl and protomer_summary.json
+```
+
+### Charge and protomer evaluation
+[protomer_evals/](protomer_evals/): post-hoc check on `generate.py --evaluate` output. For each relaxed sample, it records whether the formal charge matches the reference (`charge_match`) and whether the sample appears among its own enumerated pH 7.4 protomers under each method (`charge_and_tautomer_<method>` requires both). Methods: `molscrub`, `dimorphite`, `dimorphite_corrected` ([dimorphite_correction.py](protomer_evals/dimorphite_correction.py), ported from [protonate_utils](https://github.com/PatWalters/protonate_utils)), and `chemaxon` (licensed). The Dimorphite methods need `uv pip install dimorphite-dl`.
+
+```bash
+python generate.py --model max --molblock-charges refs.pkl --charge -1 --evaluate --output-dir out/charge_m1
+python examples/experiments/protomer_evals/run_protomer_evals.py --output-dir out/charge_m1 \
+  --methods molscrub dimorphite_corrected
+# writes out/charge_m1/protomer_rowwise.pkl and protomer_summary.json
+```
+
 
 ## Docking optimization
 

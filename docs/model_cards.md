@@ -73,4 +73,6 @@ The histogram counts are the molecules sampled from the training set and may not
 
 ## Throughput
 
-Sampling cost is governed by the model, `N_x1`, and `batch_size`; see [GPU recommendations](gpu_recommendations.md) for measured batch sizes across cards for *ShEPhERD-2*. *ShEPhERD-2 Max* uses more memory per sample and requires smaller batches.
+Sampling cost is governed by the model, `N_x1`, and `batch_size`; see [GPU recommendations](gpu_recommendations.md) for measured batch sizes across cards for both *ShEPhERD-2* and *ShEPhERD-2 Max*.
+
+For CUDA inference, enabling fast inference (`load_model(fast_inference=True)`) gives **8×–9×** higher peak throughput and substantially lower memory per sample (recommended starting point on H100: `batch_size ≈ 20,000 / N_x1`, or half that for lower per-batch latency). Without the fast path, *ShEPhERD-2 Max* uses ~3.4× more memory per sample and requires smaller batches.

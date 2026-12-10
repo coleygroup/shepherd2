@@ -80,6 +80,7 @@ samples = model.generate(
     condition=ref_profile,
 )
 ```
+Note that the first model call will take a minute or two to compile. We offer accelerators at inference for CUDA GPUs (sm_80+) which can be loaded with the model: `load_model(fast_inference=True)`.
 
 For multi-GPU inference, call `model.generate_distributed(...)` or `model.generate_composition_distributed(...)` inside an `if __name__ == "__main__":` block. The total batch is divided across the selected GPUs, and the guard prevents workers from launching more workers.
 
@@ -122,6 +123,7 @@ Key options (see `python generate.py --help` for all options):
 |---|---|
 | **Model** | |
 | `--model` | `mosesaq` or `max` (default `mosesaq`) |
+| `--fast` | Recommended for sm_80+ GPUs: 8×–9× faster generation and 1.6×–9.9× less GPU memory at the same batch size. See [GPU recommendations](docs/gpu_recommendations.md). |
 | **Conditioning** | |
 | `--charge` | Target net charge for Max. Defaults to the reference formal charge when available, otherwise zero. |
 | `--condition all\|shape\|esp\|pharm` | Repeat to combine; default `all`. |
@@ -153,11 +155,7 @@ Pharmacophore/scaffold modes require `--sdf` or `--molblock-charges` input and p
 
 ### Choosing `batch_size`
 
-`batch_size` should be tuned depending on the number of atoms in your system and your GPU. We recommend the H100 settings below as a starting point. See [GPU recommendations](docs/gpu_recommendations.md) for benchmarks and guidance for other GPUs.
-
-| card | estimate | druglike (`N_x1` ~ 50)<br>bs (s/batch; s/mol) | large (~80)<br>bs (s/batch; s/mol) | extra large (~120)<br>bs [s/batch; s/mol] |
-|---|---|---:|---:|---:|
-| H100 (80 GB) | `10,000 / N_x1` | 192 [108; 0.56] | 96 [98; 1.02] | 96 [174; 1.81] |
+`batch_size` should be tuned depending on the number of atoms in your system and your GPU. For 8×–9× faster CUDA generation with 1.6×–9.9× less GPU memory at the same batch size, use `--fast` (CLI) or `load_model(fast_inference=True)` (Python). This acceleration requires sm_80+ and is tuned for sm_89/sm_90 (see [tested hardware](docs/gpu_recommendations.md#tested-hardware-fast-inference)). See [GPU recommendations](docs/gpu_recommendations.md) for benchmarks and batch-size estimates for both *ShEPhERD-2* and *ShEPhERD-2 Max*, with and without `--fast`.
 
 
 ## Evaluations

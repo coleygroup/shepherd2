@@ -96,8 +96,12 @@ def distributed_generate_worker(
     shards: list[tuple[int, dict[str, Any]]],
     seed: int,
     generation_method: str,
+    fast_inference: dict | None = None,
 ) -> list[GeneratedSample]:
-    """Load one model replica and generate this rank's shard of the total batch."""
+    """Load one model replica and generate this rank's shard of the total batch.
+
+    ``fast_inference`` is None (off) or the options for ``shepherd.fast_inference.enable``.
+    """
     from shepherd.loader import load_model
 
     device_index = device_ids[rank]
@@ -113,6 +117,8 @@ def distributed_generate_worker(
     torch.cuda.manual_seed(worker_seed)
 
     model = load_model(local_checkpoint_path=checkpoint_path, device=f"cuda:{device_index}")
+    if fast_inference is not None:
+        model.enable_fast_inference(**fast_inference)
     return getattr(model, generation_method)(**generate_kwargs)
 
 
@@ -124,6 +130,7 @@ def run_distributed(
     devices: int | Sequence[int] | None,
     seed: int | None,
     checkpoint_path: str | None,
+    fast_inference: dict | None = None,
 ) -> list[GeneratedSample]:
     """Launch process-per-GPU generation workers and concatenate their samples.
 
@@ -180,6 +187,7 @@ def run_distributed(
                     shards,
                     base_seed,
                     generation_method,
+                    fast_inference,
                 )
                 for rank in range(len(shards))
             ]

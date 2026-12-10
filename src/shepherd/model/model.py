@@ -740,7 +740,8 @@ class Model(torch.nn.Module):
                 num_nodes = input_dict['x1']['decoder']['batch'].shape[0],
                 reduce = 'mean',
             )
-            dense_bond_edge_attr = torch_geometric.utils.to_dense_adj(
+            bond_adjacency = getattr(self, "_fast_bond_adjacency", torch_geometric.utils.to_dense_adj)
+            dense_bond_edge_attr = bond_adjacency(
                 undirected_bond_edge_index,
                 edge_attr = undirected_bond_edge_x,
                 max_num_nodes = input_dict['x1']['decoder']['batch'].shape[0],

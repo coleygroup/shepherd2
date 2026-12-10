@@ -3,9 +3,11 @@ Thin wrapper for the lightning module.
 """
 from __future__ import annotations
 
+import warnings
 from typing import TYPE_CHECKING, Literal, Sequence
 
 import numpy as np
+import torch
 
 if TYPE_CHECKING:
     from shepherd.interaction_profile import (
@@ -28,9 +30,79 @@ class ShepherdModel:
     def __init__(self, lightning_module, *, checkpoint_path: str | None = None):
         self.lightning_module = lightning_module
         self._checkpoint_path = checkpoint_path
+        # Options passed to `shepherd.fast_inference.enable`, or None when it is off.
+        # Kept so that distributed workers, which reload the model, can reapply them.
+        self._fast_inference_opts: dict | None = None
 
     def __getattr__(self, name):
         return getattr(self.lightning_module, name)
+
+    @property
+    def fast_inference_enabled(self) -> bool:
+        return self._fast_inference_opts is not None
+
+    def enable_fast_inference(self, **opts) -> ShepherdModel:
+        """Switch this model to the Triton fast-inference kernels (CUDA only). Returns `self`.
+
+        Equivalent to ``load_model(..., fast_inference=True)`` for a model that is already
+        loaded. On a non-CUDA device this warns and leaves the model unchanged. Calling it
+        again while it is enabled does nothing; call :meth:`disable_fast_inference` first
+        to change options.
+
+        Debugging options
+        -----------------
+        Normal use needs no options. Each one turns off part of the fast path, which helps
+        isolate a numerical difference or failure. They follow the internal structure of
+        `shepherd.fast_inference` and may change between releases.
+
+        compile_encoders : bool (default True)
+            Wrap the patched EquiformerV3 encoders in `torch.compile`. The Triton attention
+            kernels are used either way.
+        compile_others : bool (default True)
+            `torch.compile` the small joint-processing and denoiser submodules.
+        fold_mixers : bool (default True)
+            Replace the joint e3nn tensor-product mixers with versions built from the
+            trained weights. False keeps the e3nn forward.
+        mixer_backend : {"auto", "dense", "struct"} (default "auto")
+            Used when `fold_mixers` is True. "dense": one folded matrix product (l <= 1
+            only in practice; the matrices reach gigabytes at l = 2). "struct": compact
+            per-path weights, compiled. "auto": dense up to l = 1 and struct above, with a
+            check, once per power-of-two batch size, that falls back to e3nn where faster.
+        patch_model : bool (default True)
+            Avoid the O(N^2) dense bond adjacency in `forward_x1_decoder_encoder`.
+        patch_sampler : bool (default True)
+            Keep the EDM sampler state on the GPU. Only active for generation with this model.
+
+        The options are kept on the model and reapplied in the worker processes of
+        `generate_distributed` / `generate_composition_distributed`.
+
+        Example
+        -------
+        >>> model = load_model().enable_fast_inference(fold_mixers=False)
+        """
+        if self.fast_inference_enabled:
+            return self
+        if torch.device(self.lightning_module.device).type != "cuda":
+            warnings.warn(
+                "fast_inference requires a CUDA device; using the reference model.",
+                stacklevel=2,
+            )
+            return self
+        from shepherd.fast_inference import enable  # lazy: Triton is only needed here
+
+        enable(self.lightning_module, **opts)
+        self._fast_inference_opts = dict(opts)
+        return self
+
+    def disable_fast_inference(self) -> ShepherdModel:
+        """Restore the reference encoders, mixers and x1 encoder forward. Returns `self`."""
+        if not self.fast_inference_enabled:
+            return self
+        from shepherd.fast_inference import disable
+
+        disable(self.lightning_module)
+        self._fast_inference_opts = None
+        return self
 
     def generate(
         self,
@@ -613,6 +685,7 @@ class ShepherdModel:
             devices=devices,
             seed=seed,
             checkpoint_path=checkpoint_path or self._checkpoint_path,
+            fast_inference=self._fast_inference_opts,
         )
 
     def to_shepherd_score_inputs(

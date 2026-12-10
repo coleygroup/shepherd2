@@ -7,7 +7,8 @@ interaction profile from each, conditionally generates samples, and writes the v
 molecules to one SDF per reference. Optionally scores the samples against the
 conditioning profile with shepherd-score's ConditionalEvalPipeline.
 
-Choose between ShEPhERD-2 (`mosesaq`) and ShEPhERD-2 Max (`max`) models with `--model`.
+Choose between ShEPhERD-2 (`mosesaq`) and ShEPhERD-2 Max (`max`) models with `--model`
+and use the optimized Triton kernels for generation with `--fast` for sm_80+ GPUs.
 
 Examples
 --------
@@ -104,6 +105,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--model", choices=get_args(ModelType), default="mosesaq",
         help="Checkpoint to load: ShEPhERD-2 (`mosesaq`) or ShEPhERD-2 Max (`max`).",
+    )
+    parser.add_argument("--fast", action="store_true",
+        help="Use the optimized Triton kernels for generation (CUDA only, sm_80+; "
+        "see docs/gpu_recommendations.md).",
     )
 
     # Input sources
@@ -501,7 +506,7 @@ PROFILE_SETTINGS = ("seed", "solvent", "relax_references", "neutralize_esp")
 
 # settings for generation
 GENERATION_SETTINGS = PROFILE_SETTINGS + (
-    "n_samples", "checkpoint", "sample_xtb", "condition_com", "charge", "model",
+    "n_samples", "checkpoint", "sample_xtb", "condition_com", "charge", "model", "fast",
 )
 
 
@@ -845,7 +850,7 @@ def check_generation_settings_change(args: argparse.Namespace, results_dir: Path
 
     current = {key: comparable_setting(getattr(args, key)) for key in GENERATION_SETTINGS}
     current["condition_modalities"] = modalities_for_json(modalities)
-    previous_config = {"model": "mosesaq", "charge": None, **previous_config}
+    previous_config = {"model": "mosesaq", "fast": False, "charge": None, **previous_config}
     changed = {
         key: (previous_config[key], value) for key, value in current.items()
         if key in previous_config and previous_config[key] != value
@@ -933,6 +938,7 @@ def generate_for_reference(model, cond: Conditioning, modalities, args,
         "full_samples": bool(args.save_samples),
         **({"charge": args.charge} if args.charge is not None else {}),
         **({"model": args.model} if args.model != "mosesaq" else {}),
+        **({"fast": True} if args.fast else {}),
         **cond.record,
     }
 
@@ -1077,6 +1083,7 @@ def load_generation_model(args: argparse.Namespace, conditionings):
         device=args.device,
         local_checkpoint_path=str(args.checkpoint) if args.checkpoint else None,
         cache_dir=str(args.cache_dir) if args.cache_dir else None,
+        fast_inference=args.fast,
     )
     # sampler.py raises this per reference; catching it here names the checkpoint instead
     if any(cond.scaffold for cond in conditionings) and not model.params.get(

@@ -154,6 +154,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--add-pharms", type=int, default=0)
     parser.add_argument("--batch-size", type=int, default=20)
     parser.add_argument("--checkpoint", type=Path)
+    parser.add_argument(
+        "--fast", action="store_true",
+        help="Use the Triton fast-inference kernels (shepherd.fast_inference; CUDA only)",
+    )
     parser.add_argument("--device", choices=("cpu", "cuda"), default='cuda' if torch.cuda.is_available() else 'cpu')
     parser.add_argument("--eval-workers", type=int, default=20, help="Parallel workers for evaluation over each reference")
     parser.add_argument("--test-path", type=Path, default=TEST_PATH)
@@ -270,6 +274,7 @@ def main() -> None:
     model = load_model(
         local_checkpoint_path=str(args.checkpoint) if args.checkpoint else None,
         device=args.device,
+        fast_inference=args.fast,
     )
 
     failed = {}

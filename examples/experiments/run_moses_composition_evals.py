@@ -181,6 +181,9 @@ def parse_args() -> argparse.Namespace:
 
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--checkpoint", type=Path)
+    parser.add_argument("--fast", action="store_true",
+        help="Use the Triton fast-inference kernels (shepherd.fast_inference; CUDA only)",
+    )
     parser.add_argument("--device", choices=("cpu", "cuda"),
         default="cuda" if torch.cuda.is_available() else "cpu",
     )
@@ -498,6 +501,7 @@ def main() -> None:
     model = load_model(
         local_checkpoint_path=str(args.checkpoint) if args.checkpoint else None,
         device=args.device,
+        fast_inference=args.fast,
     )
     _check_profile_settings(args, model.params)
 

@@ -187,6 +187,10 @@ def parse_args() -> argparse.Namespace:
         help="Do not condition on the reference formal charge, and do not pass "
              "expected_charge to shepherd-score",
     )
+    parser.add_argument(
+        "--fast", action="store_true",
+        help="Use the Triton fast-inference kernels (shepherd.fast_inference; CUDA only)",
+    )
     parser.add_argument("--device", choices=("cpu", "cuda"), default='cuda' if torch.cuda.is_available() else 'cpu')
     parser.add_argument("--eval-workers", type=int, default=20, help="Parallel workers for evaluation over each reference")
     parser.add_argument("--test-path", type=Path, default=TEST_PATH)
@@ -290,6 +294,7 @@ def main() -> None:
         model_type=args.model_type,
         local_checkpoint_path=str(args.checkpoint) if args.checkpoint else None,
         device=args.device,
+        fast_inference=args.fast,
     )
     supports_charge = is_charge_conditioned(model)
     use_charge = supports_charge and not args.no_charge_conditioning
@@ -314,7 +319,7 @@ def main() -> None:
     if config_path.exists() and not args.overwrite:
         previous = json.loads(config_path.read_text())
         for key in ("model_type", "checkpoint", "test_path", "charge_conditioning",
-                    "batch_size", "add_atoms", "add_pharms"):
+                    "batch_size", "add_atoms", "add_pharms", "fast"):
             if previous.get(key) != config[key]:
                 raise ValueError(f"Cached samples use different {key}. Choose a fresh --output-dir or --overwrite.")
     config_path.write_text(

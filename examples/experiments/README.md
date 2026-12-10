@@ -100,6 +100,15 @@ python examples/experiments/protomer_evals/run_protomer_evals.py --output-dir ou
 # writes out/charge_m1/protomer_rowwise.pkl and protomer_summary.json
 ```
 
+### Inference timing
+[run_timing_benchmark.py](run_timing_benchmark.py): time conditional generation on one MOSES-aq test reference (default index 27: N_x1=50, N_x4=8), replicated across a batch-size ladder (24 ... 2048). Only the `generate` call is timed: each batch size gets one warmup call and the median of three timed repeats, and the ladder stops at the first out-of-memory size. It runs on any device (`--device cuda|mps|cpu`, chosen automatically by default). Compare runs by mol/s at each run's best batch size, which is printed at the end and stored under `best` in the JSON.
+
+```bash
+python examples/experiments/run_timing_benchmark.py --out out/timing/mosesaq_base.json
+python examples/experiments/run_timing_benchmark.py --fast --out out/timing/mosesaq_fast.json
+python examples/experiments/run_timing_benchmark.py --model max --fast --out out/timing/max_fast.json
+```
+
 
 ## Docking optimization
 

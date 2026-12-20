@@ -63,8 +63,8 @@ training:
     validation_index: 1
   validation_conditional: false
 dataset:
-  # Optional directory of precomputed surfaces mirroring data_dir (surfaces_NNN.h5 <->
-  # molblock_charges_NNN.h5). null generates surfaces on the fly.
+  # Use training/generate_surfaces.py to cache each molblock_charges_NNN.h5 as
+  # surfaces_NNN.h5 in a separate directory. null generates surfaces on the fly.
   surface_cache_dir: null
   explicit_hydrogens: true
   probe_radius: 0.6

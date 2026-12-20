@@ -112,6 +112,8 @@ The training datasets (MOSES-aq for *ShEPhERD-2* and ZINC20 for *ShEPhERD-2 Max*
 python -u training/train.py base.yaml 0 --data-dir /path/to/hdf5-files
 ```
 
+Surfaces are generated on the fly by default. To speed up training, precompute them with `training/generate_surfaces.py` and set `dataset.surface_cache_dir` to the output directory. Each cache file must match its source by index (`molblock_charges_NNN.h5` → `surfaces_NNN.h5`).
+
 Checkpoints are saved under `jobs/<output_dir>`, as configured by `training.output_dir`. If `last.ckpt` already exists there, the script creates a timestamped backup (`last.backup-<timestamp>.ckpt`) and automatically resumes training from `last.ckpt`. Remove or rename `last.ckpt` to start a fresh run.
 
 ## Inference

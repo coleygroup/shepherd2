@@ -41,3 +41,39 @@ def test_cached_and_uncached_surfaces(tmp_path, monkeypatch):
     assert len(calls) == 1
     for key in ("pos", "pos_forward_noised", "x", "x_forward_noised", "virtual_node_mask"):
         torch.testing.assert_close(graphs[0]["x3"][key], graphs[1]["x3"][key])
+
+
+def test_generate_surfaces(tmp_path):
+    import open3d as o3d
+    from training.generate_surfaces import generate_surfaces
+
+    data = tmp_path / "data"
+    data.mkdir()
+    source = data / "molblock_charges_0.h5"
+    # A nonzero centroid exercises the translation between the file and training frames.
+    mol = Chem.MolFromSmiles("CCO")
+    conf = Chem.Conformer(3)
+    for i, pos in enumerate([(9., 4., 0.), (10.5, 4., 0.), (11., 5.3, 0.)]):
+        conf.SetAtomPosition(i, pos)
+    mol.AddConformer(conf)
+    block = Chem.MolToMolBlock(mol)
+    with h5py.File(source, "w") as f:
+        f.attrs["n_molecules"] = 2
+        f["molblocks"] = [block.encode()] * 2
+        f["charges_lengths"] = [3, 3]
+        f["charges"] = [[.1, .1, -.2]] * 2
+
+    cache = tmp_path / "cache"
+    generate_surfaces(source, cache / "surfaces_0.h5")
+    kwargs = dict(x1=True, x2=False, x3=True, x4=False, num_points_x3=75, probe_radius=.6)
+    cached = HeteroDatasetHDF5(data, surface_cache_dir=cache, **kwargs)
+    uncached = HeteroDatasetHDF5(data, **kwargs)
+    for i in range(2):
+        o3d.utility.random.seed(zlib.crc32(f"{source.name}:{i}".encode()) & 0x7FFFFFFF)
+        np.random.seed(16)
+        torch.manual_seed(16)
+        expected = uncached[i]["x3"]["pos"]
+        np.random.seed(16)
+        torch.manual_seed(16)
+        actual = cached[i]["x3"]["pos"]
+        torch.testing.assert_close(actual, expected, atol=.004, rtol=0)

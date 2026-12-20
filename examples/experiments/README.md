@@ -110,6 +110,14 @@ python examples/experiments/protomer_evals/run_protomer_evals.py --output-dir ou
 # writes out/charge_m1/protomer_rowwise.pkl and protomer_summary.json
 ```
 
+### REOS and out-of-distribution rings
+[reos_ood_evals/](reos_ood_evals/) checks relaxed molecules for REOS alerts and ring systems absent from ChEMBL. Install `useful_rdkit_utils` and run the standalone evaluator on existing `generate.py --evaluate` output.
+
+```bash
+python examples/experiments/reos_ood_evals/run_reos_ood_evals.py --output-dir out/charge_m1
+# writes out/charge_m1/reos_ood_rowwise.pkl and reos_ood_summary.json
+```
+
 ### Inference timing
 [run_timing_benchmark.py](run_timing_benchmark.py): time conditional generation on one MOSES-aq test reference (default index 27: N_x1=50, N_x4=8), replicated across a batch-size ladder (24 ... 2048). Only the `generate` call is timed: each batch size gets one warmup call and the median of three timed repeats, and the ladder stops at the first out-of-memory size. It runs on any device (`--device cuda|mps|cpu`, chosen automatically by default). Compare runs by mol/s at each run's best batch size, which is printed at the end and stored under `best` in the JSON.
 

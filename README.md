@@ -1,5 +1,8 @@
 # *ShEPhERD-2*
 
+[![bioRxiv](https://img.shields.io/badge/bioRxiv-2026.09.10.750648-b31b1b.svg)](https://www.biorxiv.org/content/10.64898/2026.09.10.750648v2)
+[![Website](https://img.shields.io/badge/Website-ShEPhERD--2-blue.svg)](https://kentoabeywardane.github.io/shepherd2.html)
+
 This repository contains the code for [*ShEPhERD-2*](https://doi.org/10.64898/2026.09.10.750648), a 3D molecular generative model that operates on an interaction profile composed of shape, electrostatics, and pharmacophores.
 
 *ShEPhERD-2* samples diverse molecular structures conditioned on specified interaction profiles, and introduces precise control through pharmacophore prioritization, substructure constraints, and composition of multiple interaction profiles. These features enable bioisosteric fragment merging, dual-target design, selectivity engineering, and modality hopping.

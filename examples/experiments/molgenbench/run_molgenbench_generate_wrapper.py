@@ -16,7 +16,7 @@ import torch
 # Module level, not inside main(): --parallel-over reference pickles generate.py functions
 # by reference, and the spawned children re-import this module to resolve them.
 ROOT = Path(__file__).resolve().parents[3]
-sys.path.insert(0, str(ROOT / "src"))  # src FIRST -- see CLAUDE.md's PYTHONPATH gotcha
+sys.path.insert(0, str(ROOT / "src"))  # src first, so this checkout's package shadows an installed shepherd
 sys.path.insert(0, str(ROOT))
 
 import generate  # noqa: E402
@@ -26,7 +26,12 @@ TEST_PATH = DATA_DIR / "molgenbench_inputs_20260609.pkl"
 SCAFFOLD_PATH = DATA_DIR / "interaction_atom_indices.json"
 PRIORITY_PATH = DATA_DIR / "interaction_pharm_prioritization.json"
 
-MODES = ("conditional", "pharm-priority", "pharm-priority-scaffold")
+MODELS = ("mosesaq", "max")
+MODES = ("conditional", "scaffold", "pharm-priority", "pharm-priority-scaffold")
+# Modes that fix reference scaffold atoms during denoising
+SCAFFOLD_MODES = ("scaffold", "pharm-priority-scaffold")
+# Modes that fix pharmacophores, with high-priority ones weighted by a mask
+PHARM_PRIORITY_MODES = ("pharm-priority", "pharm-priority-scaffold")
 
 # The ten (added atoms, added pharmacophores) combinations the benchmark samples over
 PATTERN_TOKENS = ("a0p0", "a1p0", "a2p0", "a2p1", "a2p2",
@@ -67,6 +72,10 @@ def parse_args() -> argparse.Namespace:
                              "so every chunk holds an entire add atom/pharm pattern.")
     parser.add_argument("--device", choices=("cpu", "cuda"),
                         default="cuda" if torch.cuda.is_available() else "cpu")
+    parser.add_argument("--model", choices=MODELS, default="mosesaq",
+                        help="ShEPhERD-2 (`mosesaq`) or ShEPhERD-2 Max (`max`). Charged "
+                             "references have their ESP neutralized for mosesaq only. Set "
+                             "this to match --checkpoint when giving one.")
     parser.add_argument("--checkpoint", type=Path)
     parser.add_argument("--eval-workers", type=int, default=10,
                         help="Worker processes converting samples to RDKit molecules")
@@ -116,20 +125,24 @@ def build_argv(args: argparse.Namespace) -> list[str]:
         "--device", args.device,
         "--seed", str(args.seed),
         "--num-workers", str(args.eval_workers),
-        # Fixed by the benchmark: charged references are neutralized, samples are converted
-        # without xTB, and whole references are converted in parallel.
-        "--neutralize-esp",
+        "--model", args.model,
+        # Fixed by the benchmark: samples are converted without xTB, and whole references
+        # are converted in parallel.
         "--sample-xtb", "none",
         "--parallel-over", "reference",
     ]
+    if args.model == "mosesaq":
+        # MOSES-aq was trained on neutral molecules, so charged reference ESPs are
+        # neutralized. Max conditions on the true ESP and the reference formal charge.
+        argv.append("--neutralize-esp")
     if args.checkpoint is not None:
         argv += ["--checkpoint", str(args.checkpoint)]
-    if args.mode != "conditional":
+    if args.mode in PHARM_PRIORITY_MODES:
         # Priority pharmacophores are fixed and the rest are inpainted, equivalent to
         # pharmacophore_conditioning=True plus a 0/1 mask.
         argv += ["--pharm-mode", "pharm-priority",
                  "--pharm-masks", str(args.pharm_prioritization_path)]
-    if args.mode == "pharm-priority-scaffold":
+    if args.mode in SCAFFOLD_MODES:
         argv += ["--scaffold-atoms", str(args.scaffold_indices_path)]
     if args.indices is not None:
         argv += ["--indices", *(str(index) for index in args.indices)]

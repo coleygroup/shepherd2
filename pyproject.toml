@@ -13,7 +13,7 @@ authors = [
 requires-python = ">=3.11,<3.12"
 dependencies = [
     "pytorch-lightning",
-    "rdkit",
+    "rdkit>=2026.3.1",
     "e3nn",
     "open3d>=0.18",
     "numpy",
@@ -23,7 +23,7 @@ dependencies = [
     "omegaconf",
     "h5py",
     "meeko",
-    "shepherd-score>=1.4",
+    "shepherd-score>=1.4.1",
 ]
 
 [project.urls]

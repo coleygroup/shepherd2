@@ -1,5 +1,8 @@
 # *ShEPhERD-2*
 
+[![bioRxiv](https://img.shields.io/badge/bioRxiv-2026.09.10.750648-b31b1b.svg)](https://www.biorxiv.org/content/10.64898/2026.09.10.750648v2)
+[![Website](https://img.shields.io/badge/Website-ShEPhERD--2-blue.svg)](https://kentoabeywardane.github.io/shepherd2.html)
+
 This repository contains the code for [*ShEPhERD-2*](https://doi.org/10.64898/2026.09.10.750648), a 3D molecular generative model that operates on an interaction profile composed of shape, electrostatics, and pharmacophores.
 
 *ShEPhERD-2* samples diverse molecular structures conditioned on specified interaction profiles, and introduces precise control through pharmacophore prioritization, substructure constraints, and composition of multiple interaction profiles. These features enable bioisosteric fragment merging, dual-target design, selectivity engineering, and modality hopping.
@@ -43,7 +46,9 @@ xTB is required and is not pip-installable. If you run into issues with the cond
 
 Here, we demonstrate the most straightforward application of interaction-conditioned generation with ShEPhERD-2. Full tutorials can be found in [examples/tutorials](examples/tutorials/).
 
-The trained weights are hosted on [Hugging Face](https://huggingface.co/kabeywar/shepherd2) and are downloaded automatically on first use.
+Two model variants are supported: *ShEPhERD-2* and *ShEPhERD-2 Max* which vary by training distribution and elemental coverage. *ShEPhERD-2* was trained on the 1.6M neutral molecules from MOSES while *ShEPhERD-2 Max* was trained on 101.2M protomers from ZINC20 and supports charge conditioning. For details please reference the [model cards](docs/model_cards.md).
+
+Public weights are hosted on [Hugging Face](https://huggingface.co/kabeywar/shepherd2) and are downloaded automatically on first use.
 
 ### CLI
 
@@ -78,6 +83,7 @@ samples = model.generate(
     condition=ref_profile,
 )
 ```
+Note that the first model call will take a minute or two to compile. We offer accelerators at inference for CUDA GPUs (sm_80+) which can be loaded with the model: `load_model(fast_inference=True)`.
 
 For multi-GPU inference, call `model.generate_distributed(...)` or `model.generate_composition_distributed(...)` inside an `if __name__ == "__main__":` block. The total batch is divided across the selected GPUs, and the guard prevents workers from launching more workers.
 
@@ -96,7 +102,7 @@ profile = samples[0].to_interaction_profile()
 ## Training and inference data
 `data/conformers/` contains the relevant 3D structures, scaffold indices, and pharmacophore prioritization masks used for model evaluation and case studies. Generally, 3D molecular structures are stored as pickle files containing a list of tuples of (molblock, partial charges).
 
-The training data formatted as `.h5` files can be accessed on [Zenodo](https://doi.org/10.5281/zenodo.22675705).
+The training datasets (MOSES-aq for *ShEPhERD-2* and ZINC20 for *ShEPhERD-2 Max*) formatted as `.h5` files can be accessed on [Zenodo](https://doi.org/10.5281/zenodo.22675705). The code used to generate the ZINC20 dataset for *ShEPhERD-2 Max* is available at [coleygroup/zinc20](https://github.com/coleygroup/zinc20).
 
 ## Training
 
@@ -105,6 +111,8 @@ The training data formatted as `.h5` files can be accessed on [Zenodo](https://d
 ```bash
 python -u training/train.py base.yaml 0 --data-dir /path/to/hdf5-files
 ```
+
+Surfaces are generated on the fly by default. To speed up training, precompute them with `training/generate_surfaces.py` and set `dataset.surface_cache_dir` to the output directory. Each cache file must match its source by index (`molblock_charges_NNN.h5` → `surfaces_NNN.h5`).
 
 Checkpoints are saved under `jobs/<output_dir>`, as configured by `training.output_dir`. If `last.ckpt` already exists there, the script creates a timestamped backup (`last.backup-<timestamp>.ckpt`) and automatically resumes training from `last.ckpt`. Remove or rename `last.ckpt` to start a fresh run.
 
@@ -118,7 +126,11 @@ Key options (see `python generate.py --help` for all options):
 
 | Option | Description |
 |---|---|
+| **Model** | |
+| `--model` | `mosesaq` or `max` (default `mosesaq`) |
+| `--fast` | Recommended for sm_80+ GPUs: 8×–9× faster generation and 1.6×–9.9× less GPU memory at the same batch size. See [GPU recommendations](docs/gpu_recommendations.md). |
 | **Conditioning** | |
+| `--charge` | Target net charge for Max. Defaults to the reference formal charge when available, otherwise zero. |
 | `--condition all\|shape\|esp\|pharm` | Repeat to combine; default `all`. |
 | `--scaffold-atoms JSON` | Atom indices to fix during generation (`--sdf` or `--molblock-charges` only). |
 | `--pharm-mode MODE` | `pharm-full`: fix all; `pharm-priority`: fix selected, inpaint rest; `pharm-priority-only`: fix selected and drop rest. |
@@ -148,11 +160,7 @@ Pharmacophore/scaffold modes require `--sdf` or `--molblock-charges` input and p
 
 ### Choosing `batch_size`
 
-`batch_size` should be tuned depending on the number of atoms in your system and your GPU. We recommend the H100 settings below as a starting point. See [GPU recommendations](docs/gpu_recommendations.md) for benchmarks and guidance for other GPUs.
-
-| card | estimate | druglike (`N_x1` ~ 50)<br>bs (s/batch; s/mol) | large (~80)<br>bs (s/batch; s/mol) | extra large (~120)<br>bs [s/batch; s/mol] |
-|---|---|---:|---:|---:|
-| H100 (80 GB) | `10,000 / N_x1` | 192 [108; 0.56] | 96 [98; 1.02] | 96 [174; 1.81] |
+`batch_size` should be tuned depending on the number of atoms in your system and your GPU. For 8×–9× faster CUDA generation with 1.6×–9.9× less GPU memory at the same batch size, use `--fast` (CLI) or `load_model(fast_inference=True)` (Python). This acceleration requires sm_80+ and is tuned for sm_89/sm_90 (see [tested hardware](docs/gpu_recommendations.md#tested-hardware-fast-inference)). See [GPU recommendations](docs/gpu_recommendations.md) for benchmarks and batch-size estimates for both *ShEPhERD-2* and *ShEPhERD-2 Max*, with and without `--fast`.
 
 
 ## Evaluations

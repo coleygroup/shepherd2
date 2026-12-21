@@ -176,6 +176,8 @@ def _inference_step_comp_edm(
     x1_is_diffused_atom: torch.Tensor | None = None,
     x4_is_diffused_pharm: torch.Tensor | None = None,
     scaffold_task: torch.Tensor | None = None,
+    # target molecular net charge (B,) for charge-conditioned models
+    net_charge: torch.Tensor | None = None,
     # composition
     weights_conditions: torch.Tensor | None = None,
     include_x0_pred: bool = False,
@@ -214,6 +216,8 @@ def _inference_step_comp_edm(
         Atom inpainting dict applied to every condition.
     x1_is_diffused_atom, x4_is_diffused_pharm, scaffold_task : Optional[torch.Tensor] (default=None)
         Scaffold / pharmacophore diffusion masks.
+    net_charge : Optional[torch.Tensor] (default=None)
+        (B,) target molecular net charge, shared across all conditions (None defaults to 0).
     weights_conditions : Optional[torch.Tensor] (default=None)
         Per-condition composition weights.
     include_x0_pred : bool (default=False)
@@ -311,6 +315,8 @@ def _inference_step_comp_edm(
     else:
         scaffold_task_batched = torch.zeros((batch_size * cdtn_size,), dtype=torch.bool)
 
+    net_charge_batched = net_charge.repeat(cdtn_size) if net_charge is not None else None
+
     # build EDM model input dict (sigma replaces timestep)
     input_dict = _prepare_edm_model_input(
         device=model_pl.device,
@@ -339,6 +345,7 @@ def _inference_step_comp_edm(
         x1_is_diffused_atom=x1_is_diffused_batched,
         x4_is_diffused_pharm=x4_is_diffused_batched,
         scaffold_task=scaffold_task_batched,
+        net_charge=net_charge_batched,
     )
 
     with torch.no_grad():

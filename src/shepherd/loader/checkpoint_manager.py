@@ -16,17 +16,40 @@ MODEL_CHECKPOINTS = {
         'resume_filename': 'shepherd2/shepherd2-mosesaq-resume.ckpt',
         'description': 'MOSES-aq trained model with shape, electrostatics, and pharmacophores',
     },
+    'max': {
+        'repo_id': HF_REPO_ID,
+        'inference_filename': 'shepherd2-max/shepherd2-max-zinc20-charge-inference.ckpt',
+        'resume_filename': 'shepherd2-max/shepherd2-max-zinc20-charge-resume.ckpt',
+        'description': (
+            'ShEPhERD-2 Max (lmax=2): ZINC20 trained model with shape, electrostatics, '
+            'pharmacophores, and net-charge conditioning'
+        ),
+    },
 }
+
+# Other names accepted for a model type
+MODEL_ALIASES = {
+    'zinc': 'max',
+    'moses': 'mosesaq',
+}
+
+ModelType = Literal['mosesaq', 'moses', 'max', 'zinc']
+
+
+def resolve_model_type(model_type: str) -> str:
+    """Return the MODEL_CHECKPOINTS key for a model type or one of its aliases."""
+    resolved = MODEL_ALIASES.get(model_type, model_type)
+    if resolved not in MODEL_CHECKPOINTS:
+        raise ValueError(
+            f"Unknown model type: {model_type}. "
+            f"Available types: {list(MODEL_CHECKPOINTS) + list(MODEL_ALIASES)}"
+        )
+    return resolved
 
 
 def get_checkpoint_filename(model_type: str, inference_only: bool = True) -> str:
     """Return the Hugging Face filename for a model type and checkpoint variant."""
-    if model_type not in MODEL_CHECKPOINTS:
-        raise ValueError(
-            f"Unknown model type: {model_type}. "
-            f"Available types: {list(MODEL_CHECKPOINTS.keys())}"
-        )
-    checkpoint_info = MODEL_CHECKPOINTS[model_type]
+    checkpoint_info = MODEL_CHECKPOINTS[resolve_model_type(model_type)]
     if inference_only:
         return checkpoint_info['inference_filename']
     return checkpoint_info['resume_filename']
@@ -50,7 +73,7 @@ class CheckpointManager:
 
     def get_checkpoint_path(
         self,
-        model_type: Literal['mosesaq'],
+        model_type: ModelType,
         force_download: bool = False,
         inference_only: bool = True,
     ) -> str:
@@ -59,7 +82,7 @@ class CheckpointManager:
 
         Arguments
         ---------
-        model_type: Type of model checkpoint to retrieve
+        model_type: Type of model checkpoint to retrieve ('mosesaq', or 'max' / 'zinc')
         force_download: Whether to force re-download even if cached
         inference_only: If True, download the stripped inference checkpoint;
             if False, download the full training-resume checkpoint
@@ -68,6 +91,7 @@ class CheckpointManager:
         -------
         Path to the downloaded checkpoint file
         """
+        model_type = resolve_model_type(model_type)
         checkpoint_info = MODEL_CHECKPOINTS[model_type]
         filename = get_checkpoint_filename(model_type, inference_only=inference_only)
 
@@ -137,8 +161,7 @@ class CheckpointManager:
             return
 
         if model_type:
-            if model_type not in MODEL_CHECKPOINTS:
-                raise ValueError(f"Unknown model type: {model_type}")
+            model_type = resolve_model_type(model_type)
             # Clear both inference and resume variants for this model type
             for inference_only in (True, False):
                 filename = get_checkpoint_filename(model_type, inference_only=inference_only)
@@ -158,7 +181,7 @@ class CheckpointManager:
 
 
 def get_checkpoint_path(
-    model_type: Literal['mosesaq'],
+    model_type: ModelType,
     cache_dir: str | None = None,
     force_download: bool = False,
     inference_only: bool = True,
@@ -168,7 +191,7 @@ def get_checkpoint_path(
 
     Arguments
     ---------
-    model_type: Type of model checkpoint to retrieve
+    model_type: Type of model checkpoint to retrieve ('mosesaq', or 'max' / 'zinc')
     cache_dir: Directory to cache downloaded checkpoints (optional)
     force_download: Whether to force download even if cached
     inference_only: If True, prefer the stripped inference checkpoint;

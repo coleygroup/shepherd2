@@ -2740,9 +2740,9 @@ requires-dist = [
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=7.0.0" },
     { name = "pytest-cov", marker = "extra == 'dev'", specifier = ">=4.0.0" },
     { name = "pytorch-lightning" },
-    { name = "rdkit" },
+    { name = "rdkit", specifier = ">=2026.3.1" },
     { name = "ruff", marker = "extra == 'dev'" },
-    { name = "shepherd-score", specifier = ">=1.4" },
+    { name = "shepherd-score", specifier = ">=1.4.1" },
     { name = "torch", marker = "extra == 'cpu'", specifier = "==2.6.0", index = "https://download.pytorch.org/whl/cpu", conflict = { package = "shepherd", extra = "cpu" } },
     { name = "torch", marker = "extra == 'cu118'", specifier = "==2.6.0+cu118", index = "https://download.pytorch.org/whl/cu118", conflict = { package = "shepherd", extra = "cu118" } },
     { name = "torch", marker = "extra == 'cu124'", specifier = "==2.6.0+cu124", index = "https://download.pytorch.org/whl/cu124", conflict = { package = "shepherd", extra = "cu124" } },
@@ -2773,7 +2773,7 @@ provides-extras = ["cpu", "cu118", "cu124", "cu126", "cu128", "cu130", "dev"]
 
 [[package]]
 name = "shepherd-score"
-version = "1.4.0"
+version = "1.4.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "molscrub" },
@@ -2792,9 +2792,9 @@ dependencies = [
     { name = "torch", version = "2.9.1+cu130", source = { url = "https://download.pytorch.org/whl/cu130/torch-2.9.1%2Bcu130-cp311-cp311-manylinux_2_28_x86_64.whl" }, marker = "(extra == 'extra-8-shepherd-cpu' and extra == 'extra-8-shepherd-cu118') or (extra == 'extra-8-shepherd-cpu' and extra == 'extra-8-shepherd-cu124') or (extra == 'extra-8-shepherd-cpu' and extra == 'extra-8-shepherd-cu126') or (extra == 'extra-8-shepherd-cpu' and extra == 'extra-8-shepherd-cu128') or (extra == 'extra-8-shepherd-cu118' and extra == 'extra-8-shepherd-cu124') or (extra == 'extra-8-shepherd-cu118' and extra == 'extra-8-shepherd-cu126') or (extra == 'extra-8-shepherd-cu118' and extra == 'extra-8-shepherd-cu128') or (extra == 'extra-8-shepherd-cu124' and extra == 'extra-8-shepherd-cu126') or (extra == 'extra-8-shepherd-cu124' and extra == 'extra-8-shepherd-cu128') or (extra == 'extra-8-shepherd-cu126' and extra == 'extra-8-shepherd-cu128') or (extra != 'extra-8-shepherd-cu128' and extra == 'extra-8-shepherd-cu130') or (extra != 'extra-8-shepherd-cpu' and extra != 'extra-8-shepherd-cu118' and extra != 'extra-8-shepherd-cu124' and extra != 'extra-8-shepherd-cu126' and extra == 'extra-8-shepherd-cu130')" },
     { name = "torch", version = "2.13.0", source = { registry = "https://pypi.org/simple" }, marker = "(extra == 'extra-8-shepherd-cpu' and extra == 'extra-8-shepherd-cu118') or (extra == 'extra-8-shepherd-cpu' and extra == 'extra-8-shepherd-cu124') or (extra == 'extra-8-shepherd-cpu' and extra == 'extra-8-shepherd-cu126') or (extra == 'extra-8-shepherd-cpu' and extra == 'extra-8-shepherd-cu128') or (extra == 'extra-8-shepherd-cpu' and extra == 'extra-8-shepherd-cu130') or (extra == 'extra-8-shepherd-cu118' and extra == 'extra-8-shepherd-cu124') or (extra == 'extra-8-shepherd-cu118' and extra == 'extra-8-shepherd-cu126') or (extra == 'extra-8-shepherd-cu118' and extra == 'extra-8-shepherd-cu128') or (extra == 'extra-8-shepherd-cu118' and extra == 'extra-8-shepherd-cu130') or (extra == 'extra-8-shepherd-cu124' and extra == 'extra-8-shepherd-cu126') or (extra == 'extra-8-shepherd-cu124' and extra == 'extra-8-shepherd-cu128') or (extra == 'extra-8-shepherd-cu124' and extra == 'extra-8-shepherd-cu130') or (extra == 'extra-8-shepherd-cu126' and extra == 'extra-8-shepherd-cu128') or (extra == 'extra-8-shepherd-cu126' and extra == 'extra-8-shepherd-cu130') or (extra == 'extra-8-shepherd-cu128' and extra == 'extra-8-shepherd-cu130') or (extra != 'extra-8-shepherd-cpu' and extra != 'extra-8-shepherd-cu118' and extra != 'extra-8-shepherd-cu124' and extra != 'extra-8-shepherd-cu126' and extra != 'extra-8-shepherd-cu128' and extra != 'extra-8-shepherd-cu130')" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/db/5b/2ef220a42d188761cda696691557e2ded0082beebac2d905cacc1f78e0c1/shepherd_score-1.4.0.tar.gz", hash = "sha256:2a14ac1c0cc175154b078e40cc0f91fb091917b67c707b42181d65fa9da54500", size = 1021253, upload-time = "2026-09-08T20:57:31.325Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/3c/5a/f8e7f9b0949b5531b13201c051cf7e518a2e017f8746e6142dd6dc362c41/shepherd_score-1.4.1.tar.gz", hash = "sha256:ff8cc2a1342529df66119ec9a89d55a08ae4c9d5994ae9146a3d1fbb652af050", size = 1023773, upload-time = "2026-11-14T00:44:18.158Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/ee/42/908540a02263d18fc7e0d715b1021e5255ae014e08c78fa9929585576eae/shepherd_score-1.4.0-py3-none-any.whl", hash = "sha256:4106244294dccad10bb16e4a4082a5f84352b6d68281dd33d04f36f7d93f77fa", size = 697002, upload-time = "2026-09-08T20:57:29.192Z" },
+    { url = "https://files.pythonhosted.org/packages/38/dc/553b73000d5b3ba83775fa9be274b560feb04daa1b1117141ede63ba49ea/shepherd_score-1.4.1-py3-none-any.whl", hash = "sha256:796c882b8f04ae3f0616e217aff81b3fe5cddd1b79768935a6e7fed573296460", size = 698241, upload-time = "2026-11-14T00:44:15.857Z" },
 ]
 
 [[package]]

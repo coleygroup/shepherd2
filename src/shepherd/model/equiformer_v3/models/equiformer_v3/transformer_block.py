@@ -578,6 +578,27 @@ class GatedSwiGLUGridMLP(torch.nn.Module):
         return output_grid
 
 
+def charge_adaln_modulate(x, modulation, lmax):
+    """AdaLN-style equivariant modulation for net-charge conditioning.
+
+    `modulation` has shape (N, (lmax + 2) * C): one gain per degree l and channel
+    (shared across all 2l + 1 orders m to preserve equivariance), followed by an
+    l=0-only shift. Zero modulation is the identity.
+    """
+    num_channels = x.shape[-1]
+    gains, beta = modulation.split([(lmax + 1) * num_channels, num_channels], dim=-1)
+    gains = gains.view(-1, lmax + 1, num_channels)
+    # Expand each degree's gain across its (2l + 1) orders statically (avoids
+    # data-dependent repeat_interleave syncs / torch.compile graph breaks).
+    expanded_gains = torch.cat(
+        [gains[:, l : l + 1, :].expand(-1, 2 * l + 1, -1) for l in range(lmax + 1)],
+        dim=1,
+    )
+    out = x * (1.0 + expanded_gains)
+    # Out-of-place to avoid mutating normalized features needed by autograd.
+    return torch.cat((out[:, :1, :] + beta.unsqueeze(1), out[:, 1:, :]), dim=1)
+
+
 class TransBlockV3(torch.nn.Module):
     """
     Adjusted to add input_sphere_channels to the arguments as we do in ShEPhERDv1.
@@ -632,6 +653,10 @@ class TransBlockV3(torch.nn.Module):
             drop_path_rate (float):     Drop path rate
             proj_drop (float):          Dropout rate for outputs of attention and FFN
             ffn_drop (float):           Dropout rate for the hidden features in FFN
+
+            charge_context_channels (int | None):
+                                        ShEPhERDv2: width of per-node charge context for AdaLN on
+                                        `norm_1` and `norm_2` (zero-initialized). None disables it.
     """
     def __init__(
         self,
@@ -666,10 +691,12 @@ class TransBlockV3(torch.nn.Module):
         value_drop=0.0,
         drop_path_rate=0.0,
         proj_drop=0.0,
-        ffn_drop=0.0
+        ffn_drop=0.0,
+        charge_context_channels=None,
     ):
         super().__init__()
 
+        self.lmax = lmax
         self.norm_1 = get_normalization_layer(norm_type, lmax=lmax, num_channels=num_in_channels)
 
         self.ga = EquivariantGraphAttention(
@@ -709,6 +736,17 @@ class TransBlockV3(torch.nn.Module):
 
         self.norm_2 = get_normalization_layer(norm_type, lmax=lmax, num_channels=num_in_channels)
 
+        # ShEPhERDv2: net-charge AdaLN projections (zero-init -> identity at init)
+        self.charge_conditioning_attn_modulation = None
+        self.charge_conditioning_ffn_modulation = None
+        if charge_context_channels is not None:
+            modulation_dim = (lmax + 2) * num_in_channels
+            self.charge_conditioning_attn_modulation = torch.nn.Linear(charge_context_channels, modulation_dim)
+            self.charge_conditioning_ffn_modulation = torch.nn.Linear(charge_context_channels, modulation_dim)
+            for layer in (self.charge_conditioning_attn_modulation, self.charge_conditioning_ffn_modulation):
+                torch.nn.init.zeros_(layer.weight)
+                torch.nn.init.zeros_(layer.bias)
+
         self.ffn = FeedForwardNetwork(
             num_in_channels=num_in_channels,
             num_hidden_channels=ffn_hidden_channels,
@@ -733,12 +771,19 @@ class TransBlockV3(torch.nn.Module):
         edge_distance,
         edge_index,
         edge_envelope_weight=None,  # for smooth cutoff
-        batch=None                  # for GraphDropPath
+        batch=None,                 # for GraphDropPath
+        charge_context=None,        # (N, charge_context_channels), ShEPhERDv2
     ):
         outputs = x
         x_res = x
 
         outputs = self.norm_1(outputs)
+        if self.charge_conditioning_attn_modulation is not None:
+            if charge_context is None:
+                raise ValueError("charge_context is required when charge_context_channels is set")
+            outputs = charge_adaln_modulate(
+                outputs, self.charge_conditioning_attn_modulation(charge_context), self.lmax
+            )
         outputs = self.ga(
             outputs,
             edge_distance,
@@ -755,6 +800,10 @@ class TransBlockV3(torch.nn.Module):
 
         x_res = outputs
         outputs = self.norm_2(outputs)
+        if self.charge_conditioning_ffn_modulation is not None:
+            outputs = charge_adaln_modulate(
+                outputs, self.charge_conditioning_ffn_modulation(charge_context), self.lmax
+            )
         outputs = self.ffn(outputs)
 
         if self.drop_path is not None:
@@ -767,4 +816,4 @@ class TransBlockV3(torch.nn.Module):
 
         outputs = outputs + x_res
 
-        return outputs
+        return outputs

@@ -7,6 +7,9 @@ interaction profile from each, conditionally generates samples, and writes the v
 molecules to one SDF per reference. Optionally scores the samples against the
 conditioning profile with shepherd-score's ConditionalEvalPipeline.
 
+Choose between ShEPhERD-2 (`mosesaq`) and ShEPhERD-2 Max (`max`) models with `--model`
+and use the optimized Triton kernels for generation with `--fast` for sm_80+ GPUs.
+
 Examples
 --------
     python generate.py --smiles CCO CCN --output-dir out/
@@ -21,6 +24,7 @@ Examples
 from __future__ import annotations
 
 import argparse
+import functools
 import math
 import multiprocessing as mp
 import os
@@ -31,7 +35,7 @@ import tempfile
 import traceback
 from functools import partial
 from pathlib import Path
-from typing import Callable
+from typing import Callable, get_args
 
 import numpy as np
 import pandas as pd
@@ -40,6 +44,7 @@ from rdkit import Chem, rdBase
 from tqdm import tqdm
 
 from shepherd import load_model
+from shepherd.loader.checkpoint_manager import ModelType
 from shepherd.extract import create_rdkit_molecule, mol_charges_from_samples
 from shepherd.interaction_profile import InteractionProfile, extract_interaction_profile
 from shepherd.utils.generation import (
@@ -52,6 +57,7 @@ from shepherd.utils.generation import (
     chunk_node_counts,
     chunk_sizes,
     comparable_setting,
+    drop_unsupported_scaffold_atoms,
     has_molecules,
     load_chunk,
     modalities_for_json,
@@ -98,6 +104,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("--model", choices=get_args(ModelType), default="mosesaq",
+        help="Checkpoint to load: ShEPhERD-2 (`mosesaq`) or ShEPhERD-2 Max (`max`).",
+    )
+    parser.add_argument("--fast", action="store_true",
+        help="Use the optimized Triton kernels for generation (CUDA only, sm_80+; "
+        "see docs/gpu_recommendations.md).",
     )
 
     # Input sources
@@ -193,6 +206,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--batch-size", type=int,
         help="Samples per model call (default: min(50, --n-samples)). Tune to your GPU; "
         "see the batch-size table in the README.",
+    )
+    parser.add_argument("--charge", type=int,
+        help="Target molecular net charge (Max only; defaults to the reference formal charge)",
     )
 
     # post-generation work/evals
@@ -478,7 +494,7 @@ def load_references(args: argparse.Namespace) -> tuple[list[Reference], dict[str
         raise RuntimeError("No usable reference molecules were loaded")
 
     charged = [ref.index for ref in references if Chem.GetFormalCharge(ref.mol) != 0]
-    if charged and not args.neutralize_esp:
+    if charged and not args.neutralize_esp and args.charge is None and args.model in ("moses", "mosesaq") and not args.checkpoint:
         print(
             f"NOTE: {len(charged)} reference(s) carry a non-zero formal charge "
             f"(indices {charged}). The default MOSES-aq checkpoint was trained on neutral "
@@ -492,7 +508,7 @@ PROFILE_SETTINGS = ("seed", "solvent", "relax_references", "neutralize_esp")
 
 # settings for generation
 GENERATION_SETTINGS = PROFILE_SETTINGS + (
-    "n_samples", "checkpoint", "sample_xtb", "condition_com",
+    "n_samples", "checkpoint", "sample_xtb", "condition_com", "charge", "model", "fast",
 )
 
 
@@ -836,6 +852,7 @@ def check_generation_settings_change(args: argparse.Namespace, results_dir: Path
 
     current = {key: comparable_setting(getattr(args, key)) for key in GENERATION_SETTINGS}
     current["condition_modalities"] = modalities_for_json(modalities)
+    previous_config = {"model": "mosesaq", "fast": False, "charge": None, **previous_config}
     changed = {
         key: (previous_config[key], value) for key, value in current.items()
         if key in previous_config and previous_config[key] != value
@@ -921,6 +938,9 @@ def generate_for_reference(model, cond: Conditioning, modalities, args,
         "modalities": modalities_for_json(modalities),
         # a chunk trimmed to x1 cannot serve a resumed run that now wants full samples
         "full_samples": bool(args.save_samples),
+        **({"charge": args.charge} if args.charge is not None else {}),
+        **({"model": args.model} if args.model != "mosesaq" else {}),
+        **({"fast": True} if args.fast else {}),
         **cond.record,
     }
 
@@ -951,6 +971,7 @@ def generate_for_reference(model, cond: Conditioning, modalities, args,
             pharmacophore_conditioning=cond.pharm,
             pharmacophore_prioritization=cond.prioritization,
             condition_center_of_mass=args.condition_com,
+            charge=args.charge,
             verbose=False,
         )
         if not args.save_samples:
@@ -962,29 +983,42 @@ def generate_for_reference(model, cond: Conditioning, modalities, args,
     return samples
 
 
-def convert_samples(samples, num_workers: int):
+def convert_samples(samples, num_workers: int, expected_charge: int | None = None):
     """Convert samples to RDKit molecules with no xTB at all.
 
     Deliberately not mol_charges_from_samples' fork pool: this also runs inside the
     per-reference workers of --parallel-over reference, where a nested daemonic pool is
     forbidden, so it spawns one only when it is the one doing the parallelism.
     """
+    convert = functools.partial(create_rdkit_molecule, expected_charge=expected_charge)
     if num_workers <= 1:
-        return [create_rdkit_molecule(sample) for sample in samples]
+        return [convert(sample) for sample in samples]
     chunksize = max(1, math.ceil(len(samples) / (num_workers * 4)))
     context = mp.get_context("spawn")
     with context.Pool(num_workers) as pool:
-        return list(pool.imap(create_rdkit_molecule, samples, chunksize=chunksize))
+        return list(pool.imap(convert, samples, chunksize=chunksize))
 
 
-def mols_from_samples(samples, args: argparse.Namespace, num_workers: int):
+def conversion_charge(model, profile: InteractionProfile, args: argparse.Namespace) -> int | None:
+    """The charge to try first when turning samples into molecules.
+    For charge-conditioned models: use the --charge value or the reference molecule's formal charge
+    Otherwise, use the default order (0, +1, -1, +2, -2)."""
+    if not model.params.get("charge_conditioning", {}).get("enabled", False):
+        return None
+    if args.charge is not None:
+        return int(args.charge)
+    return int(Chem.GetFormalCharge(profile.mol)) if profile.mol is not None else 0
+
+
+def mols_from_samples(samples, args: argparse.Namespace, num_workers: int,
+                      expected_charge: int | None = None):
     """Convert samples to molecules in the centered frame, per --sample-xtb.
 
     The returned list is aligned one-to-one with ``samples``, holding ``None`` where the
     conversion failed, so a molecule can still be named by the sample it came from.
     """
     if args.sample_xtb == "none":
-        return convert_samples(samples, num_workers)
+        return convert_samples(samples, num_workers, expected_charge)
     results = mol_charges_from_samples(
         samples,
         num_workers=num_workers,
@@ -992,6 +1026,7 @@ def mols_from_samples(samples, args: argparse.Namespace, num_workers: int):
         xtb_optimize=args.sample_xtb == "relax",
         xtb_timeout=args.xtb_timeout,
         verbose=args.verbose,
+        expected_charge=expected_charge,
     )
     return [mol for mol, _ in results]
 
@@ -1038,7 +1073,7 @@ def finish_reference(task: PendingReference, args: argparse.Namespace,
             with (task.directory / "metrics_global.pkl").open("wb") as handle:
                 pickle.dump(series_global, handle)
         else:
-            mols = mols_from_samples(task.samples, args, num_workers)
+            mols = mols_from_samples(task.samples, args, num_workers, task.expected_charge)
 
         # keep the sample index
         kept = [(index, mol) for index, mol in enumerate(mols) if mol is not None]
@@ -1060,9 +1095,11 @@ def finish_reference(task: PendingReference, args: argparse.Namespace,
 def load_generation_model(args: argparse.Namespace, conditionings):
     """Load the checkpoint and confirm it supports the conditioning this run asks for."""
     model = load_model(
+        model_type=args.model,
         device=args.device,
         local_checkpoint_path=str(args.checkpoint) if args.checkpoint else None,
         cache_dir=str(args.cache_dir) if args.cache_dir else None,
+        fast_inference=args.fast,
     )
     # sampler.py raises this per reference; catching it here names the checkpoint instead
     if any(cond.scaffold for cond in conditionings) and not model.params.get(
@@ -1072,6 +1109,14 @@ def load_generation_model(args: argparse.Namespace, conditionings):
             "--scaffold-atoms needs a checkpoint trained with scaffold_conditioning=True; "
             f"{args.checkpoint or 'the default model'} was not"
         )
+    if args.charge is not None and not model.params.get("charge_conditioning", {}).get("enabled", False):
+        raise RuntimeError(
+            "--charge needs a charge-conditioned checkpoint; "
+            f"{args.checkpoint or 'the default model'} is not"
+        )
+    drop_unsupported_scaffold_atoms(
+        conditionings, model, str(args.checkpoint or args.model)
+    )
     return model
 
 
@@ -1213,6 +1258,7 @@ def run(
 
             # Build shepherd-score pipeline kwargs since requires model.params. Evaluated
             # against the full profile (not cond.profile) for pharm subset scoring.
+            expected_charge = conversion_charge(model, profile, args)
             pipeline_kwargs = None
             if args.evaluate:
                 pipeline_kwargs = model.to_shepherd_score_inputs(
@@ -1221,6 +1267,8 @@ def run(
                     condition_modalities=modalities,
                     pharmacophore_prioritization=cond.eval_prioritization,
                 )
+                if expected_charge is not None:
+                    pipeline_kwargs["expected_charge"] = expected_charge
             pending.append(
                 PendingReference(
                     index=ref.index,
@@ -1233,6 +1281,7 @@ def run(
                         else np.asarray(profile.com_before_centering)
                     ),
                     n_samples=len(samples),
+                    expected_charge=expected_charge,
                 )
             )
         except Exception as error:

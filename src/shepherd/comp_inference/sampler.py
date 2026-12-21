@@ -29,6 +29,7 @@ from shepherd.inference.steps import (
 )
 from shepherd.inference.utils import (
     _add_trajectories_to_generated_structures,
+    _resolve_net_charge,
     resolve_early_stop_steps,
 )
 from shepherd.comp_inference.steps import (
@@ -593,6 +594,8 @@ def generate_composition(
     condition_center_of_mass: 'Literal["origin", "auto"] | np.ndarray' = 'origin',
     inpaint: InpaintAdvancedOptions | None = None,
 
+    charge: int | list[int] | None = None,
+
     num_steps: int = 400,
 
     # EDM stochastic sampler options
@@ -618,10 +621,10 @@ def generate_composition(
     alignment_ema_alpha: float = 1.0,  # 1.0 = no smoothing, <1.0 = EMA smoothing
 ) -> list[GeneratedSample]:
     """
-    Compositional EDM generation mirroring gen_composition3 from comp_inference.
+    Compositional EDM generation.
 
-    Multiple interaction-profile conditions are composed via weighted combination
-    of EDM D_theta predictions, then denoised with an EDM ODE step.
+    Multiple interaction-profile conditions are composed by a weighted sum of their
+    EDM D_theta predictions at each denoising step.
 
     Arguments
     ---------
@@ -662,23 +665,50 @@ def generate_composition(
         We suggest using 'origin' for most cases.
     inpaint : InpaintAdvancedOptions, optional
         Overrides applied to every profile/atom_condition, as in ``generate()``.
+    charge : int | list[int] | None (default = None)
+        Target molecular net charge for charge-conditioned models (scalar or per-sample),
+        shared across all composed conditions (including the unconditional branch). ``None``
+        defaults to neutral (0).
     num_steps : int
         Number of EDM denoising steps.
-    early_stop_edm : int | float
-        Truncate the sampling loop. ``-1`` runs all steps; an ``int`` is an
-        absolute step count; a ``float`` in ``[0, 1]`` is a fraction of
-        ``num_steps``.
+    early_stop_edm : int | float (default = -1)
+        Number of steps of the ``num_steps`` schedule to run.
+        - negative (e.g. ``-1``): run all ``num_steps``.
+        - ``int``: run this many steps.
+        - ``float`` in ``[0, 1]``: run ``int(early_stop_edm * num_steps)`` steps, so ``1``
+          runs one step and ``1.0`` runs all of them.
+        - ``float`` > 1: run ``int(early_stop_edm)`` steps.
+        A value that resolves to 0 steps or to more than ``num_steps`` raises a ValueError.
+    shepherd_pred : bool (default = True)
+        Use predict-renoise sampling: each step predicts the clean sample and adds noise
+        back at the next noise level. If False, take EDM ODE steps instead.
     use_stochastic : bool
-        If True, adds churn noise per EDM Algorithm 2.
+        If True, adds churn noise per EDM Algorithm 2. Only used by the EDM
+        (``shepherd_pred=False``) sampler.
     S_churn, S_noise : float
         Churn parameters for stochastic sampling.
     sigma_max, sigma_min, rho : float, optional
         Override the EDM schedule from params['edm'].
     store_trajectories : bool
+    alignment_start_frac : float (default = 0.0)
+        Fraction of the ``num_steps`` schedule, counted from the end, during which ESP
+        alignment is applied. ``0.0`` disables it. For each condition that inpaints both
+        surface and ESP, the target and the previous step's D_theta prediction are aligned
+        by ESP similarity, and the resulting transform is applied to that condition's
+        inpainted x2/x3/x4 positions. Because the window is counted from the end of the
+        full schedule, ``early_stop_edm`` can cut it short.
+    alignment_interval : int (default = 10)
+        Number of steps between recomputing the alignments. The last alignments are
+        reused in between.
+    alignment_mode : {'so3', 'se3'} (default = 'so3')
+        ``'so3'`` applies only the rotation; ``'se3'`` also applies the translation.
+    alignment_ema_alpha : float (default = 1.0)
+        Weight of each new alignment in an exponential moving average of the alignments.
+        ``1.0`` uses each new alignment as is.
 
     Returns
     -------
-    list[dict] : generated structures, one per batch element.
+    list[GeneratedSample] : generated structures, one per batch element.
     """
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
@@ -722,6 +752,8 @@ def generate_composition(
         )
 
     params = model_pl.params
+    net_charge = _resolve_net_charge(charge, batch_size, params)
+
     edm_params = dict(params.get('edm', {}))
     if sigma_max is not None:
         edm_params['sigma_max'] = sigma_max
@@ -1007,6 +1039,7 @@ def generate_composition(
             x1_is_diffused_atom=x1_is_diffused_atom,
             x4_is_diffused_pharm=x4_is_diffused_pharm,
             scaffold_task=scaffold_task,
+            net_charge=net_charge,
             composition_mode=composition_mode,
             weights_conditions=weights,
             include_x0_pred=False,

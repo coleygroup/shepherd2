@@ -3,9 +3,11 @@ Thin wrapper for the lightning module.
 """
 from __future__ import annotations
 
+import warnings
 from typing import TYPE_CHECKING, Literal, Sequence
 
 import numpy as np
+import torch
 
 if TYPE_CHECKING:
     from shepherd.interaction_profile import (
@@ -28,9 +30,79 @@ class ShepherdModel:
     def __init__(self, lightning_module, *, checkpoint_path: str | None = None):
         self.lightning_module = lightning_module
         self._checkpoint_path = checkpoint_path
+        # Options passed to `shepherd.fast_inference.enable`, or None when it is off.
+        # Kept so that distributed workers, which reload the model, can reapply them.
+        self._fast_inference_opts: dict | None = None
 
     def __getattr__(self, name):
         return getattr(self.lightning_module, name)
+
+    @property
+    def fast_inference_enabled(self) -> bool:
+        return self._fast_inference_opts is not None
+
+    def enable_fast_inference(self, **opts) -> ShepherdModel:
+        """Switch this model to the Triton fast-inference kernels (CUDA only). Returns `self`.
+
+        Equivalent to ``load_model(..., fast_inference=True)`` for a model that is already
+        loaded. On a non-CUDA device this warns and leaves the model unchanged. Calling it
+        again while it is enabled does nothing; call :meth:`disable_fast_inference` first
+        to change options.
+
+        Debugging options
+        -----------------
+        Normal use needs no options. Each one turns off part of the fast path, which helps
+        isolate a numerical difference or failure. They follow the internal structure of
+        `shepherd.fast_inference` and may change between releases.
+
+        compile_encoders : bool (default True)
+            Wrap the patched EquiformerV3 encoders in `torch.compile`. The Triton attention
+            kernels are used either way.
+        compile_others : bool (default True)
+            `torch.compile` the small joint-processing and denoiser submodules.
+        fold_mixers : bool (default True)
+            Replace the joint e3nn tensor-product mixers with versions built from the
+            trained weights. False keeps the e3nn forward.
+        mixer_backend : {"auto", "dense", "struct"} (default "auto")
+            Used when `fold_mixers` is True. "dense": one folded matrix product (l <= 1
+            only in practice; the matrices reach gigabytes at l = 2). "struct": compact
+            per-path weights, compiled. "auto": dense up to l = 1 and struct above, with a
+            check, once per power-of-two batch size, that falls back to e3nn where faster.
+        patch_model : bool (default True)
+            Avoid the O(N^2) dense bond adjacency in `forward_x1_decoder_encoder`.
+        patch_sampler : bool (default True)
+            Keep the EDM sampler state on the GPU. Only active for generation with this model.
+
+        The options are kept on the model and reapplied in the worker processes of
+        `generate_distributed` / `generate_composition_distributed`.
+
+        Example
+        -------
+        >>> model = load_model().enable_fast_inference(fold_mixers=False)
+        """
+        if self.fast_inference_enabled:
+            return self
+        if torch.device(self.lightning_module.device).type != "cuda":
+            warnings.warn(
+                "fast_inference requires a CUDA device; using the reference model.",
+                stacklevel=2,
+            )
+            return self
+        from shepherd.fast_inference import enable  # lazy: Triton is only needed here
+
+        enable(self.lightning_module, **opts)
+        self._fast_inference_opts = dict(opts)
+        return self
+
+    def disable_fast_inference(self) -> ShepherdModel:
+        """Restore the reference encoders, mixers and x1 encoder forward. Returns `self`."""
+        if not self.fast_inference_enabled:
+            return self
+        from shepherd.fast_inference import disable
+
+        disable(self.lightning_module)
+        self._fast_inference_opts = None
+        return self
 
     def generate(
         self,
@@ -57,6 +129,8 @@ class ShepherdModel:
         verbose: bool = True,
         store_trajectories: bool = False,
         store_trajectories_x0: bool = False,
+        *,
+        charge: int | list[int] | None = None,
     ) -> list[GeneratedSample]:
         """
         Sample molecules. See :func:`shepherd.inference.sampler.generate`.
@@ -162,52 +236,46 @@ class ShepherdModel:
             1: high priority (conditional), 0: low priority (inpainting): ex) [1, 1, 1, 0, 0]
             The length of the list must be equal to the number of pharmacophores in the profile.
 
+        charge : int | list[int] | None (default = None)
+            Target molecular net charge for ShEPhERD-2 Max (scalar for the batch or one per
+            sample). ``None`` defaults to the formal charge of ``condition.mol`` when
+            conditioning on an InteractionProfile with a mol, else neutral (0).
+
         num_steps : int (default = 400)
             Number of steps used for constructing the denoising noise schedule and sampling.
         early_stop_edm : int | float (default = 0.9)
             Number of EDM denoising steps to actually run. The full ``num_steps``
             schedule is still constructed; this only truncates the sampling loop.
             By default, we stop at 90% of the total number of steps for our default EDM parameters.
-            - ``-1``: no early stop (run all ``num_steps``)
-            - ``int``: run this many steps
-            - ``float`` in ``[0, 1]``: run ``int(early_stop_edm * num_steps)`` steps
+            - negative (e.g. ``-1``): run all ``num_steps``.
+            - ``int``: run this many steps.
+            - ``float`` in ``[0, 1]``: run ``int(early_stop_edm * num_steps)`` steps, so ``1``
+              runs one step and ``1.0`` runs all of them.
+            - ``float`` > 1: run ``int(early_stop_edm)`` steps.
+            A value that resolves to 0 steps or to more than ``num_steps`` raises a ValueError.
+        shepherd_pred : bool (default = True)
+            Use predict-renoise sampling: each step predicts the clean sample and adds noise
+            back at the next noise level. If False, take EDM ODE steps instead.
 
         sigma_max: float | None (default = 3.0)
             Controls the prior standard deviation.
         sigma_min: float | None (default = 0.001)
-            Controls the minimum standard deviation for the nonise schedule.
+            Controls the minimum standard deviation for the noise schedule.
         rho: float | None (default = 7.0)
             Controls the shape of the noise schedule.
             >1 denoises quickly with more timesteps concentrated close to sigma_min.
 
-        # parameters for EDM unconditional generation
+        # parameters for the EDM (shepherd_pred=False) sampler
         use_stochastic: bool (default = False)
-            Whether to use stochastic sampling for unconditional generation.
+            Whether to use stochastic sampling (churn noise per EDM Algorithm 2).
         S_churn: float (default = 40.0)
-            Controls the strength of the churn noise for unconditional generation.
+            Controls the strength of the churn noise.
         S_noise: float (default = 1.0)
-            Controls the strength of the noise for unconditional generation.
+            Controls the strength of the noise.
 
         use_2nd_order_correction: bool (default = False)
             Whether to use 2nd order correction for the EDM denoising process.
             This is not applicable to the shepherd_pred=True (predict-renoise) sampler.
-
-        # property conditioning
-        do_property_cfg : bool (default = False) Whether to use property conditioning.
-        cfg_weight : float (default = 0.0) Classifier-free guidance scale ``w`` for property conditioning.
-            Sampling blends denoiser outputs as ``(1 + w) * f_cond - w * f_uncond`` per step.
-            Set ``w = 0`` for no guidance.
-        property_dict : dict | None (default = None) Dictionary containing the property values.
-            Keys are the property names and values are the property values.
-            If None, ``global_props`` is all zeros and ``global_props_mask`` is all False (no property conditioning).
-            {
-                'single_point_property_name': property_value,
-                'range_property_name': (property_value_min, property_value_max),
-            }
-            If a single-point property is not provided, it will be set to None.
-            If a range property is not provided, it will be set to (None, None).
-            Only properties whose names appear in this dict (before normalization) get
-            ``global_props_mask`` True; others stay unconditional with neutral stored values.
 
         verbose : bool (default = True) Whether to print progress bar.
         store_trajectories : bool (default = False) Whether to store the trajectories.
@@ -222,7 +290,7 @@ class ShepherdModel:
             {
             'x1': {
                 'atoms': np.ndarray (N_x1,) of ints for atomic numbers.
-                'bonds': np.ndarray of bond types between every atom pair.
+                'bonds': np.ndarray (N_x1 * (N_x1 - 1) / 2,) of bond types for each atom pair i < j.
                 'positions': np.ndarray (N_x1, 3) Coordinates of atoms.
             },
             'x3': {
@@ -251,6 +319,7 @@ class ShepherdModel:
                 scaffold_conditioning=scaffold_conditioning,
                 pharmacophore_conditioning=pharmacophore_conditioning,
                 pharmacophore_prioritization=pharmacophore_prioritization,
+                charge=charge,
                 num_steps=num_steps,
                 early_stop_edm=early_stop_edm,
                 shepherd_pred=shepherd_pred,
@@ -293,6 +362,7 @@ class ShepherdModel:
         use_2nd_order_correction: bool = False,
         verbose: bool = True,
         *,
+        charge: int | list[int] | None = None,
         devices: int | Sequence[int] | None = None,
         seed: int | None = None,
         checkpoint_path: str | None = None,
@@ -300,8 +370,8 @@ class ShepherdModel:
         """Generate independent sample shards concurrently on multiple GPUs.
 
         ``batch_size`` is the total number of samples across all selected GPUs. A
-        sequence-valued ``N_x1`` or ``N_x4`` is sliced consistently with the sample
-        shards; all other generation arguments are copied to every worker.
+        sequence-valued ``N_x1``, ``N_x4``, or ``charge`` is sliced consistently with the
+        sample shards; all other generation arguments are copied to every worker.
 
         Each worker loads its own checkpoint replica. Models returned by
         :func:`shepherd.load_model` remember that checkpoint automatically. Pass
@@ -340,6 +410,7 @@ class ShepherdModel:
             "scaffold_conditioning": scaffold_conditioning,
             "pharmacophore_conditioning": pharmacophore_conditioning,
             "pharmacophore_prioritization": pharmacophore_prioritization,
+            "charge": charge,
             "num_steps": num_steps,
             "early_stop_edm": early_stop_edm,
             "shepherd_pred": shepherd_pred,
@@ -375,6 +446,7 @@ class ShepherdModel:
         scaffold_conditioning: bool = False,
         condition_center_of_mass: Literal["origin", "auto"] | np.ndarray = "origin",
         inpaint: InpaintAdvancedOptions | None = None,
+        charge: int | list[int] | None = None,
         num_steps: int = 400,
         use_stochastic: bool = False,
         S_churn: float = 40.0,
@@ -392,39 +464,93 @@ class ShepherdModel:
         alignment_ema_alpha: float = 1.0,
     ) -> list[GeneratedSample]:
         """
-        Compositional EDM generation mirroring gen_composition3 from comp_inference.
+        Compositional EDM generation.
 
-        Multiple interaction-profile conditions are composed via weighted combination
-        of EDM D_theta predictions, then denoised with an EDM ODE step.
+        Multiple interaction-profile conditions are composed by a weighted sum of their
+        EDM D_theta predictions at each denoising step.
 
         Arguments
         ---------
-        model_pl : LightningModule
         N_x1, N_x4 : int
             Number of atoms / pharmacophores to generate.
         batch_size : int
-        conditions : list[dict]
-            Each dict is passed to gen_edm_inpainting_dict as keyword arguments.
-        atom_conditions : dict
-            Passed to gen_x1_edm_inpainting_dict as keyword arguments.
+        profiles : list[InteractionProfile]
+            One condition per entry, composed via weighted combination of EDM
+            D_theta predictions, translated via
+            ``comp_inference.utils.condition_kwargs_from_profile`` (same objects
+            used by ``shepherd.inference.sampler.generate``).
         weights_conditions : np.ndarray
             Per-condition weights (excluding the implicit unconditional component).
         composition_mode : str
             "default" prepends an unconditional condition (weight = 1 - sum(weights)).
             "conditional" uses only the supplied conditions.
+        atom_condition : InteractionProfile | ConditionAtoms, optional
+            x1 conditioning target (scaffold and/or x1 inpainting), translated via
+            ``comp_inference.utils.atom_condition_kwargs_from_profile``. ``None``
+            means no atom conditioning.
+        condition_modalities : see InteractionProfile.to_generate_kwargs.
+            Applied to every entry of ``profiles``.
+        pharmacophore_conditioning, scaffold_conditioning : bool (default=False)
+            As in ``generate()`` — not derived from ``profiles``/``atom_condition``
+            themselves.
+        condition_center_of_mass : {'origin', 'auto'} | np.ndarray (3,), default='origin'
+            Coordinate-frame handling for ``atom_condition``, mirroring
+            ``generate()``'s argument of the same name. ``'origin'`` uses
+            ``atom_condition``'s coordinates as given. ``'auto'`` -- only
+            meaningful with ``scaffold_conditioning=True`` -- centers the scaffold
+            on its own COM for denoising and shifts the output back to the input
+            frame afterward. A length-3 array subtracts that explicit offset
+            instead. Ignored if ``atom_condition`` is None. The single shared
+            offset this resolves to is also applied to every entry of
+            ``profiles`` (surface/ESP/pharmacophore conditioning share one frame
+            with the atom condition; see ``gen_x1_edm_inpainting_dict``).
+            We suggest using 'origin' for most cases.
+        inpaint : InpaintAdvancedOptions, optional
+            Overrides applied to every profile/atom_condition, as in ``generate()``.
+        charge : int | list[int] | None (default = None)
+            Target molecular net charge for charge-conditioned models (scalar or per-sample),
+            shared across all composed conditions (including the unconditional branch). ``None``
+            defaults to neutral (0).
         num_steps : int
             Number of EDM denoising steps.
+        early_stop_edm : int | float (default = -1)
+            Number of steps of the ``num_steps`` schedule to run.
+            - negative (e.g. ``-1``): run all ``num_steps``.
+            - ``int``: run this many steps.
+            - ``float`` in ``[0, 1]``: run ``int(early_stop_edm * num_steps)`` steps, so ``1``
+              runs one step and ``1.0`` runs all of them.
+            - ``float`` > 1: run ``int(early_stop_edm)`` steps.
+            A value that resolves to 0 steps or to more than ``num_steps`` raises a ValueError.
+        shepherd_pred : bool (default = True)
+            Use predict-renoise sampling: each step predicts the clean sample and adds noise
+            back at the next noise level. If False, take EDM ODE steps instead.
         use_stochastic : bool
-            If True, adds churn noise per EDM Algorithm 2.
+            If True, adds churn noise per EDM Algorithm 2. Only used by the EDM
+            (``shepherd_pred=False``) sampler.
         S_churn, S_noise : float
             Churn parameters for stochastic sampling.
         sigma_max, sigma_min, rho : float, optional
             Override the EDM schedule from params['edm'].
         store_trajectories : bool
+        alignment_start_frac : float (default = 0.0)
+            Fraction of the ``num_steps`` schedule, counted from the end, during which ESP
+            alignment is applied. ``0.0`` disables it. For each condition that inpaints both
+            surface and ESP, the target and the previous step's D_theta prediction are aligned
+            by ESP similarity, and the resulting transform is applied to that condition's
+            inpainted x2/x3/x4 positions. Because the window is counted from the end of the
+            full schedule, ``early_stop_edm`` can cut it short.
+        alignment_interval : int (default = 10)
+            Number of steps between recomputing the alignments. The last alignments are
+            reused in between.
+        alignment_mode : {'so3', 'se3'} (default = 'so3')
+            ``'so3'`` applies only the rotation; ``'se3'`` also applies the translation.
+        alignment_ema_alpha : float (default = 1.0)
+            Weight of each new alignment in an exponential moving average of the alignments.
+            ``1.0`` uses each new alignment as is.
 
         Returns
         -------
-        list[dict] : generated structures, one per batch element.
+        list[GeneratedSample] : generated structures, one per batch element.
         """
         from shepherd.comp_inference.sampler import generate_composition
         self.lightning_module.freeze()
@@ -443,6 +569,7 @@ class ShepherdModel:
                 scaffold_conditioning=scaffold_conditioning,
                 condition_center_of_mass=condition_center_of_mass,
                 inpaint=inpaint,
+                charge=charge,
                 num_steps=num_steps,
                 use_stochastic=use_stochastic,
                 S_churn=S_churn,
@@ -478,6 +605,7 @@ class ShepherdModel:
         scaffold_conditioning: bool = False,
         condition_center_of_mass: Literal["origin", "auto"] | np.ndarray = "origin",
         inpaint: InpaintAdvancedOptions | None = None,
+        charge: int | list[int] | None = None,
         num_steps: int = 400,
         use_stochastic: bool = False,
         S_churn: float = 40.0,
@@ -514,6 +642,7 @@ class ShepherdModel:
             "scaffold_conditioning": scaffold_conditioning,
             "condition_center_of_mass": condition_center_of_mass,
             "inpaint": inpaint,
+            "charge": charge,
             "num_steps": num_steps,
             "use_stochastic": use_stochastic,
             "S_churn": S_churn,
@@ -556,6 +685,7 @@ class ShepherdModel:
             devices=devices,
             seed=seed,
             checkpoint_path=checkpoint_path or self._checkpoint_path,
+            fast_inference=self._fast_inference_opts,
         )
 
     def to_shepherd_score_inputs(

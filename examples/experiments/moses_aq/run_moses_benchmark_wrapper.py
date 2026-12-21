@@ -151,6 +151,9 @@ def parse_args() -> argparse.Namespace:
                              "denoising and shifts the samples back afterwards")
     parser.add_argument("--batch-size", type=int, default=20,
                         help="Samples per model call")
+    parser.add_argument("--model", choices=("mosesaq", "max"), default="mosesaq",
+                        help="ShEPhERD-2 (`mosesaq`) or ShEPhERD-2 Max (`max`), loaded "
+                             "when --checkpoint is not given")
     parser.add_argument("--checkpoint", type=Path)
     parser.add_argument("--device", choices=("cpu", "cuda"),
                         default="cuda" if torch.cuda.is_available() else "cpu")
@@ -216,6 +219,7 @@ def build_argv(args: argparse.Namespace, scaffold_path: Path | None) -> list[str
         "--add-pharms", str(args.add_pharms),
         "--condition-com", args.condition_com,
         "--device", args.device,
+        "--model", args.model,
         "--seed", str(args.seed),
         "--num-workers", str(args.eval_workers),
         "--parallel-over", args.eval_parallelism,

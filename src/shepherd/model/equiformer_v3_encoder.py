@@ -152,6 +152,8 @@ class EquiformerV3(torch.nn.Module, GraphModelMixin):
         avg_degree (float):      Normalization factor for sum aggregation over edges
 
         enforce_max_neighbors_strictly (bool):      When edges are subselected based on the `max_neighbors` arg, arbitrarily select amongst equidistant / degenerate edges to have exactly the correct number.
+
+        charge_context_channels (int | None):       ShEPhERDv2: width of per-node charge context for block AdaLN (None disables).
     """
     def __init__(
         self,
@@ -215,6 +217,8 @@ class EquiformerV3(torch.nn.Module, GraphModelMixin):
         avg_degree=_AVG_DEGREE,
 
         enforce_max_neighbors_strictly=True,
+
+        charge_context_channels=None,
     ):
         super().__init__()
 
@@ -285,6 +289,7 @@ class EquiformerV3(torch.nn.Module, GraphModelMixin):
         self.avg_degree = avg_degree
 
         self.enforce_max_neighbors_strictly = enforce_max_neighbors_strictly
+        self.charge_context_channels = charge_context_channels
 
         # Atom-type embedding
         # ShEPhERDv2: replaced with linear layers
@@ -369,7 +374,8 @@ class EquiformerV3(torch.nn.Module, GraphModelMixin):
                 value_drop=self.value_drop,
                 drop_path_rate=self.drop_path_rate,
                 proj_drop=self.proj_drop,
-                ffn_drop=self.ffn_drop
+                ffn_drop=self.ffn_drop,
+                charge_context_channels=self.charge_context_channels,
             )
             block_class = TransBlockV3
             self.blocks.append(block_class(**block_config_dict))
@@ -491,6 +497,7 @@ class EquiformerV3(torch.nn.Module, GraphModelMixin):
         edge_index,
         edge_envelope_weight,
         batch,
+        charge_context=None,
     ):
         # Transformer blocks
         for i in range(self.num_layers):
@@ -501,6 +508,7 @@ class EquiformerV3(torch.nn.Module, GraphModelMixin):
                     edge_index,
                     edge_envelope_weight,
                     batch,     # for GraphDropPath
+                    charge_context,
                 )
             elif self.gradient_checkpointing_block_list[i] == 1:
                 x = torch.utils.checkpoint.checkpoint(
@@ -510,6 +518,7 @@ class EquiformerV3(torch.nn.Module, GraphModelMixin):
                     edge_index,
                     edge_envelope_weight,
                     batch,     # for GraphDropPath
+                    charge_context,
                     use_reentrant=False
                 )
             else:
@@ -528,7 +537,7 @@ class EquiformerV3(torch.nn.Module, GraphModelMixin):
         return x, x_final
 
 
-    def _forward_direct(self, x_input, pos, edge_index, edge_distance, edge_distance_vec, batch, edge_attr = None):
+    def _forward_direct(self, x_input, pos, edge_index, edge_distance, edge_distance_vec, batch, edge_attr = None, charge_context = None):
         """
         Adjusted for ShEPhERDv2
         - removed forces and stress blocks
@@ -552,6 +561,7 @@ class EquiformerV3(torch.nn.Module, GraphModelMixin):
             edge_index,
             edge_envelope_weight,
             batch,
+            charge_context,
         )
 
         # outputs = {}
@@ -568,9 +578,10 @@ class EquiformerV3(torch.nn.Module, GraphModelMixin):
         return x_post_norm, x_final # ShEPhERD v2: returns (x, x_final) but x_final is always ignored since final_blocks = 0
 
 
-    def forward(self, x_input, pos, edge_index, edge_distance, edge_distance_vec, batch, edge_attr = None):
+    def forward(self, x_input, pos, edge_index, edge_distance, edge_distance_vec, batch, edge_attr = None, charge_context = None):
         """
-        Adjusted for ShEPhERDv2: removed _forward_gradient method
+        Adjusted for ShEPhERDv2: removed _forward_gradient method.
+        Pass charge_context of shape (N, charge_context_channels) when charge_context_channels is set.
         """
         output = self._forward_direct(
             x_input=x_input,
@@ -580,6 +591,7 @@ class EquiformerV3(torch.nn.Module, GraphModelMixin):
             edge_distance_vec=edge_distance_vec,
             batch=batch,
             edge_attr=edge_attr,
+            charge_context=charge_context,
         )
         return output
 

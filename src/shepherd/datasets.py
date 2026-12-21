@@ -240,6 +240,8 @@ class HeteroDataset(torch_geometric.data.Dataset):
 
         data = {}
         data['sigma'] = torch.from_numpy(sigma.copy()).float()
+        # Molecular net charge for charge-conditioned models; shape (1,) per graph -> (B,) after batching.
+        data['net_charge'] = torch.tensor([Chem.GetFormalCharge(mol)], dtype=torch.float)
 
         is_diffused_atom = np.ones(mol.GetNumAtoms(), dtype=bool)
 
@@ -457,7 +459,8 @@ class HeteroDataset(torch_geometric.data.Dataset):
         add_virtual_node,
         remove_noise_COM,
         virtual_node_pos = None,
-        sigma: np.ndarray | None = None
+        sigma: np.ndarray | None = None,
+        precomputed_surface = None,
     ):
 
         if sigma is None:
@@ -466,14 +469,24 @@ class HeteroDataset(torch_geometric.data.Dataset):
         data = {}
         data['sigma'] = torch.from_numpy(sigma.copy()).float()
 
-        utils = _get_shepherd_utils()
-        pos = utils['get_molecular_surface'](
-            atom_centers,
-            radii,
-            num_points=num_points,
-            probe_radius = self.probe_radius,
-            num_samples_per_atom = 20,
-        )
+        if precomputed_surface is None:
+            utils = _get_shepherd_utils()
+            pos = utils['get_molecular_surface'](
+                atom_centers,
+                radii,
+                num_points=num_points,
+                probe_radius = self.probe_radius,
+                num_samples_per_atom = 20,
+            )
+        else:
+            # Cached surfaces are stored relative to the original atom centroid.
+            # Surface generation is translation-equivariant, so anchoring the cache
+            # to this item's atom centroid reproduces its current coordinate frame.
+            assert precomputed_surface.shape == (num_points, 3), (
+                f"cached surface has shape {precomputed_surface.shape}, "
+                f"expected {(num_points, 3)}"
+            )
+            pos = precomputed_surface.astype(np.float64) + atom_centers.mean(0)[None, :]
 
         pos = pos * self.scale_point_cloud
 
@@ -780,7 +793,7 @@ class HeteroDataset(torch_geometric.data.Dataset):
         return self.process_item(mol_block, charges, k)
 
 
-    def process_item(self, mol_block, charges, k):
+    def process_item(self, mol_block, charges, k, precomputed_surface=None):
         mol = Chem.MolFromMolBlock(mol_block, removeHs = False)
 
         # Lazy import to avoid pickling issues with spawn multiprocessing
@@ -938,6 +951,7 @@ class HeteroDataset(torch_geometric.data.Dataset):
                 self.remove_noise_COM_x2,
                 virtual_node_pos = virtual_node_pos,
                 sigma=sigma,
+                precomputed_surface=precomputed_surface,
             )
 
             data_dict['x2'] = x2_data
@@ -968,6 +982,7 @@ class HeteroDataset(torch_geometric.data.Dataset):
                 self.remove_noise_COM_x3,
                 virtual_node_pos = virtual_node_pos,
                 sigma=sigma,
+                precomputed_surface=precomputed_surface,
             )
 
             # the x3 point cloud, if re-centered, is displaced from the atom centers used to generate it.

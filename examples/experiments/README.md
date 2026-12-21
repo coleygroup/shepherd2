@@ -159,5 +159,11 @@ python examples/experiments/run_ga_docking_exploitation.py \
 ## Utilities
 
 - [molgenbench/convert_shepherd_outputs_to_molgenbench.py](molgenbench/convert_shepherd_outputs_to_molgenbench.py): convert generated SDFs to MolGenBench's Hit-to-Lead layout. Requires a downloaded MolGenBench dataset from [Zenodo](https://zenodo.org/records/18183463).
+- [mannwhitney_stats.py](mannwhitney_stats.py): pairwise two-sided Mann-Whitney U tests with Holm-adjusted p-values and Cliff's delta. Settings used for the tables:
+  - ShEPhERD vs ShEPhERD-2: `by=["block", "setting"]`, `holm_by="block"`.
+  - Pharmacophore arms: all 6 pairs of the 4 arms, `by="Metric"` (Holm within each feature set), on samples with graph similarity ≤ 0.3.
+  - Scaffold validity and strain: `group_col="arm"`, `by=` the scaffold definition, explicit `pairs` (Baseline vs inpainting, Baseline vs conditioning, conditioning vs inpainting).
+
+  `combine_runs` turns per-run `combined_results.pkl` files into the long table it takes.
 - [molgenbench/run_molgenbench_generate_wrapper.py](molgenbench/run_molgenbench_generate_wrapper.py) and [moses_aq/run_moses_benchmark_wrapper.py](moses_aq/run_moses_benchmark_wrapper.py): examples using [generate.py](/generate.py); only for demonstrations.
 
